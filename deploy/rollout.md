@@ -32,8 +32,16 @@ deploy/rollout apply
 
 1. 在仓库 [Environments](https://github.com/xabcos/xabcio/settings/environments) 创建 `production`，限制仅 `main` 可发布。按团队需要设置[部署审批](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)。
 2. 将上面的清单、专用 SSH 部署私钥、经核对的 SSH 主机公钥记录分别保存为环境密钥 `XABCIO_HOSTS`、`XABCIO_SSH_KEY` 和 `XABCIO_KNOWN_HOSTS`。仅给部署身份所需权限。运行器需能访问所有目标的 SSH 端口。私网部署可以直接使用本机入口，无需把节点 SSH 端口开放给公网。
-3. 在 [Roll out XABCIO](https://github.com/xabcos/xabcio/actions/workflows/deploy.yml) 选择 `main` 和 `Run workflow`。先选 `plan`，确认后选 `apply`。可填单台节点 ID。若需与预演完全相同的产物，请在两次操作中填写同一个完整提交 SHA。
+3. 在 [Roll out XABCIO](https://github.com/xabcos/xabcio/actions/workflows/deploy.yml) 选择 `main` 和 `Run workflow`。先选 `plan`，确认后选 `apply`。在 `scope` 中选 `first` 仅发布清单首台，选 `all` 按清单顺序发布。分批发布或回退时请在每次运行中填写同一个完整提交 SHA。
 4. 仅从主分支上成功完成的推送或手动 CI 获取产物。构建未完成、已过期或摘要不匹配时中止。发布任务串行执行，运行中的发布不会被下一个发布自动取消。
+
+### 发布日志与隐私
+
+GitHub Actions 的运行时间、输入和日志可能公开。工作流用 `scope` 取代旧的 `target` 输入。通过 API 调用时同样传 `first` 或 `all`。指定其他单台节点时在本机使用 `deploy/rollout apply --target east`。请勿把节点名或地址填入工作流输入。
+
+Actions 中的发布脚本只输出构建标识和整体结果，失败时说明出错阶段。耗时仍会随部署规模变化。在可信终端运行 `deploy/rollout status` 查看逐台详细信息。若交接或检查失败，先核对已生效的版本，再决定如何恢复。
+
+切换仓库可见性前，请检查[历史运行日志](https://docs.github.com/en/actions/how-tos/monitor-workflows/use-workflow-run-logs)和产物。新版脚本不会修改历史记录。移除含敏感数据的内容，撤销并轮换任何曾经暴露的凭据。
 
 ## Linux 节点准备
 

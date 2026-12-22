@@ -9,9 +9,10 @@ on:
         options: [plan, apply]
         default: plan
         required: true
-      target:
-        description: All nodes in order, or a single node ID
-        type: string
+      scope:
+        description: All nodes in order, or only the first inventory entry
+        type: choice
+        options: [all, first]
         default: all
         required: true
       revision:
@@ -45,7 +46,7 @@ jobs:
       - name: Verify the fleet and run the selected operation
         env:
           MODE: ${{ inputs.mode }}
-          TARGET: ${{ inputs.target }}
+          SCOPE: ${{ inputs.scope }}
           XABCIO_HOSTS: ${{ secrets.XABCIO_HOSTS }}
           XABCIO_SSH_KEY: ${{ secrets.XABCIO_SSH_KEY }}
           XABCIO_KNOWN_HOSTS: ${{ secrets.XABCIO_KNOWN_HOSTS }}
@@ -58,4 +59,4 @@ jobs:
           printf '%s\n' "${XABCIO_SSH_KEY:?}" > "$private/key"
           printf '%s\n' "${XABCIO_KNOWN_HOSTS:?}" > "$private/known_hosts"
           unset XABCIO_HOSTS XABCIO_SSH_KEY XABCIO_KNOWN_HOSTS
-          deploy/rollout "$MODE" --target="$TARGET" --dist "$RUNNER_TEMP/dist" --inventory "$private/hosts" --identity "$private/key" --known-hosts "$private/known_hosts"
+          deploy/rollout "$MODE" --scope "$SCOPE" --dist "$RUNNER_TEMP/dist" --inventory "$private/hosts" --identity "$private/key" --known-hosts "$private/known_hosts"

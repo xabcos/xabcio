@@ -17,6 +17,18 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 
+class Progress:
+    """Keep per-host output and raw errors in the local terminal."""
+
+    def __init__(self):
+        self.actions = os.environ.get("GITHUB_ACTIONS") == "true"
+        self.phase = "Setup"
+
+    def detail(self, message):
+        if not self.actions:
+            print(message, flush=True)
+
+
 def inventory(path):
     hosts = {}
     for line in path.read_text().splitlines():
@@ -97,16 +109,15 @@ def confirm(control, expected, seconds=30):
         time.sleep(1)
 
 
-def run(options):
+def run(options, progress):
     hosts = inventory(options.inventory)
-    if os.environ.get("GITHUB_ACTIONS") == "true":
-        for name in hosts:
-            print(f"::add-mask::{name}", flush=True)
     first = next(iter(hosts))
-    if options.target != "all" and options.target not in hosts:
+    target = first if options.scope == "first" else options.target
+    if target != "all" and target not in hosts:
         raise ValueError("unknown target")
-    selected = [k for k in hosts if options.target in ("all", k)]
+    selected = list(hosts) if target == "all" else [target]
     if options.mode != "status":
+        progress.phase = "Artifact verification"
         directory = options.dist
         if directory is None:
             root = HERE.parent
@@ -117,6 +128,7 @@ def run(options):
             if not marker.is_file() or marker.read_text().strip() != revision:
                 subprocess.run([HERE / "artifact", revision, directory], cwd=root, check=True)
         digest, data = artifact(directory)
+    progress.phase = "Preflight"
     with contextlib.ExitStack() as stack:
         channels, states = {}, {}
         for name in dict.fromkeys([first, *selected]):
@@ -125,11 +137,12 @@ def run(options):
             channels[name] = call
             state = states[name] = call("inspect", control=name == first,
                                         lock=options.mode != "status")
-            print(f"{name}: {state['build']}  PID {state['pid']}  {state['routes']} routes  "
-                  f"{state['targets']} healthy targets  {state['digest'][:12]}", flush=True)
+            progress.detail(f"{name}: {state['build']}  PID {state['pid']}  {state['routes']} routes  "
+                            f"{state['targets']} healthy targets  {state['digest'][:12]}")
         control = channels[first]
         confirm(control, states, 5)
         if options.mode == "status":
+            print("Health checks passed.", flush=True)
             return
         # A Control-only rollout must also wait for its other online peers to return.
         if first in selected:
@@ -140,17 +153,20 @@ def run(options):
         def stage(name):
             result = channels[name]("stage", data, binary_sha=digest, capability=hosts[name][1],
                                     reload=reload_hash)
-            print(f"{name}: validated {result['version']}  {result['operation']}", flush=True)
+            progress.detail(f"{name}: validated {result['version']}  {result['operation']}")
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(stage, selected))
         if options.mode == "plan":
             print("Preflight passed. No service changed.")
             return
+        print("Preflight passed.", flush=True)
         for name in selected:
+            progress.phase = "Handoff"
             confirm(control, states, 5)
-            print(f"{name}: applying", flush=True)
+            progress.detail(f"{name}: applying")
             state = states[name] = channels[name]("apply")
+            progress.phase = "Health check"
             if state["digest"] != digest:
                 raise RuntimeError(f"{name}: installed binary mismatch")
             confirm(control, states)
@@ -159,18 +175,31 @@ def run(options):
             if observed != state:
                 raise RuntimeError(f"{name}: process or configuration changed during observation")
             confirm(control, states, 5)
-            print(f"{name}: verified {state['build']}  {digest[:12]}", flush=True)
+            progress.detail(f"{name}: verified {state['build']}  {digest[:12]}")
+    print("Rolling upgrade and health checks passed.", flush=True)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=["status", "plan", "apply"], nargs="?", default="status")
-    p.add_argument("--target", default="all", help="one Control node ID or all")
+    selection = p.add_mutually_exclusive_group()
+    selection.add_argument("--target", default="all", help="one Control node ID or all")
+    selection.add_argument("--scope", choices=("all", "first"), default="all",
+                           help="all nodes or only the first inventory entry")
     p.add_argument("--inventory", type=Path, default=Path.home() / ".config/xabcio/hosts")
     p.add_argument("--identity", type=Path)
     p.add_argument("--known-hosts", type=Path)
     p.add_argument("--dist", type=Path, help="local verified artifact instead of current main CI")
+    progress = Progress()
     try:
-        run(p.parse_args())
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
-        sys.exit(f"Stopped: {error}")
+        run(p.parse_args(argv), progress)
+    except Exception as error:
+        if progress.actions:
+            sys.exit(f"{progress.phase} failed. Check deployment status from a trusted terminal.")
+        if isinstance(error, (OSError, ValueError, RuntimeError, subprocess.CalledProcessError)):
+            sys.exit(f"Stopped: {error}")
+        raise
+
+
+if __name__ == "__main__":
+    main()

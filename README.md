@@ -96,6 +96,8 @@ python3 tests/upgrade.py target/release/xabcio
 
 [部署与管理](deploy/README.md) · [CI 与逐台发布](deploy/rollout.md) · [从 Nginx 迁移](docs/migration.md) · [性能实测与复现](docs/performance.md)
 
+[贡献指南](CONTRIBUTING.md) · [私下报告安全问题](SECURITY.md)
+
 ## 许可证
 
 XABCIO 采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）。
