@@ -228,6 +228,23 @@ policy.status=204
             self.start(name)
         self.wait()
         print("mTLS · 3 distinct nodes", flush=True)
+        # Browsers fetch site icons before sign-in, without an API token.
+        page = api("/", key="").decode()
+        for path, mime in (
+            ("/favicon.ico", "image/vnd.microsoft.icon"),
+            ("/mark.svg", "image/svg+xml"),
+            ("/apple-touch-icon.png", "image/png"),
+        ):
+            rel = "apple-touch-icon" if path.endswith(".png") else "icon"
+            assert f'rel="{rel}" href="{path}"' in page
+            headers = {}
+            icon = api(path, key="", response_headers=headers)
+            assert headers["content-type"] == mime
+            assert "max-age=" in headers["cache-control"]
+            assert icon == (ROOT / "web" / path[1:]).read_bytes()
+            headers.clear()
+            assert api(path, method="HEAD", key="", response_headers=headers) == b""
+            assert int(headers["content-length"]) == len(icon)
         for n in PEERS:
             self.traffic(n)
             self.traffic(n, "/busy", 429)

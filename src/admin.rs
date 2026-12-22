@@ -40,21 +40,40 @@ fn error(code: u16, why: &str) -> Reply {
     json_response(code, &json!({"error":why}))
 }
 
-fn asset(path: &str, console: bool) -> Option<(&'static str, &'static str)> {
+fn asset(path: &str, console: bool) -> Option<Reply> {
     const JS: &str = "text/javascript; charset=utf-8";
-    Some(match path {
+    let (mime, body): (_, &[u8]) = match path {
         "/" => (
             "text/html; charset=utf-8",
-            include_str!("../web/index.html"),
+            include_bytes!("../web/index.html"),
         ),
-        "/app.js" => (JS, include_str!("../web/app.js")),
-        "/fleet.js" => (JS, include_str!("../web/fleet.js")),
-        "/style.css" => ("text/css; charset=utf-8", include_str!("../web/style.css")),
-        "/mark.svg" => ("image/svg+xml", include_str!("../web/mark.svg")),
-        "/llms.txt" if console => ("text/plain; charset=utf-8", include_str!("../web/llms.txt")),
-        "/openapi.json" if console => ("application/json", include_str!("../web/openapi.json")),
+        "/app.js" => (JS, include_bytes!("../web/app.js")),
+        "/fleet.js" => (JS, include_bytes!("../web/fleet.js")),
+        "/style.css" => (
+            "text/css; charset=utf-8",
+            include_bytes!("../web/style.css"),
+        ),
+        "/mark.svg" => ("image/svg+xml", include_bytes!("../web/mark.svg")),
+        "/favicon.ico" => (
+            "image/vnd.microsoft.icon",
+            include_bytes!("../web/favicon.ico"),
+        ),
+        "/apple-touch-icon.png" => ("image/png", include_bytes!("../web/apple-touch-icon.png")),
+        "/llms.txt" if console => (
+            "text/plain; charset=utf-8",
+            include_bytes!("../web/llms.txt"),
+        ),
+        "/openapi.json" if console => ("application/json", include_bytes!("../web/openapi.json")),
         _ => return None,
-    })
+    };
+    let mut response = reply(200, mime, body);
+    if mime.starts_with("image/") {
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("public, max-age=86400"),
+        );
+    }
+    Some(response)
 }
 
 const COOKIE: &str = "__Host-xabcio";
@@ -379,9 +398,9 @@ impl Admin {
             return error(403, "此节点未托管管理中心");
         }
         if matches!(req.method, Method::GET | Method::HEAD)
-            && let Some((mime, body)) = asset(path, console.is_some())
+            && let Some(response) = asset(path, console.is_some())
         {
-            return reply(200, mime, body);
+            return response;
         }
         if let Some(socket) = console {
             let mut res = self.forward(s, socket).await;
