@@ -4,6 +4,8 @@
 
 XABCIO is an HTTP gateway built on [Pingora](https://github.com/cloudflare/pingora). One Rust binary includes the proxy, the web console and an optional control plane. Run it on a single machine or manage several nodes from one console.
 
+The console opens in Chinese by default. Select **EN** in the upper-right corner of the sign-in dialog or console to switch to English. Select **中文** to switch back. Your browser remembers the language, and switching preserves the selected node, filters and unsaved configuration.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/console-dark.png">
   <img alt="XABCIO console showing three local test nodes, their routes and request counts" src="docs/console.png">

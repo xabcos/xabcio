@@ -44,22 +44,14 @@ function theme(value) {
   document.documentElement.dataset.theme = value;
   $('theme').replaceChildren(icon(value === 'dark' ? 'sun' : 'moon'));
 }
-function savedTheme(value) {
-  try {
-    if (value) localStorage.setItem('theme', value);
-    return localStorage.getItem('theme');
-  } catch {
-    // Private browsing may disable storage. In-memory sign-in still works.
-    return null;
-  }
-}
-theme(savedTheme() || (media.matches ? 'dark' : 'light'));
+theme(preference('theme') || (media.matches ? 'dark' : 'light'));
 $('theme').onclick = () => {
   theme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
-  savedTheme(document.documentElement.dataset.theme);
+  preference('theme', document.documentElement.dataset.theme);
 };
 let state,
   auth = '',
+  authError = '',
   index,
   editingRevision,
   timer,
@@ -76,6 +68,11 @@ function note(text) {
   $('toast').hidden = false;
   timer = setTimeout(() => ($('toast').hidden = true), 3600);
 }
+function describeLogin(message = authError) {
+  authError = message;
+  if (!$('rememberRow').hidden) $('authHint').textContent = tr('浏览器仅保存登录会话。使用共享设备时，请取消勾选。');
+  $('authError').textContent = problem(authError);
+}
 async function request(path, body, method, bearer = auth) {
   const headers = { 'X-Xabcio': '1' };
   if (bearer) headers.Authorization = 'Bearer ' + bearer;
@@ -90,7 +87,7 @@ async function request(path, body, method, bearer = auth) {
   const data = await res.json();
   if (path === 'me' && res.headers.get('x-xabcio-session') === '1') {
     $('rememberRow').hidden = false;
-    $('authHint').textContent = '浏览器仅保存登录会话。使用共享设备时，请取消勾选。';
+    describeLogin();
   }
   if (res.status === 401) {
     auth = '';
@@ -98,8 +95,10 @@ async function request(path, body, method, bearer = auth) {
     $('logout').hidden = true;
     for (const dialog of document.querySelectorAll('dialog[open]:not(#auth)')) dialog.close();
     fleet.reset();
-    if (!$('auth').open) $('auth').showModal();
-    else if (path === 'me' && !bearer) throw new Error('请允许此站点使用 Cookie，或取消勾选后重试。');
+    if (!$('auth').open) {
+      describeLogin('');
+      $('auth').showModal();
+    } else if (path === 'me' && !bearer) throw new Error('请允许此站点使用 Cookie，或取消勾选后重试。');
   }
   if (!res.ok) throw new Error(data.error || '请求失败 ' + res.status);
   return data;
@@ -125,10 +124,10 @@ function destination(rule) {
   const dest = node('span', 'destination');
   if (rule.targets.length) {
     dest.textContent = rule.targets[0];
-    if (rule.targets.length > 1) dest.append(node('small', '', '另有 ' + (rule.targets.length - 1) + ' 个地址'));
+    if (rule.targets.length > 1) dest.append(node('small', '', tr('另有 {0} 个地址', rule.targets.length - 1)));
   } else {
-    const label = p.file ? '静态文件 · ' + p.file : p.acme ? 'ACME 验证' : p.redirect ? '301 重定向'
-      : p.status ? 'HTTP ' + p.status : '本地响应';
+    const label = p.file ? tr('静态文件') + ' · ' + p.file : p.acme ? tr('ACME 验证') : p.redirect ? tr('301 重定向')
+      : p.status ? 'HTTP ' + p.status : tr('本地响应');
     dest.append(node('span', '', label));
   }
   return dest;
@@ -138,16 +137,16 @@ function siteDestination(rules) {
   const local = rules.some(({ route }) => !route.rule.targets.length);
   const dest = node('span', 'destination');
   if (targets.size === 1) dest.textContent = targets.values().next().value;
-  if (targets.size > 1) dest.append(node('span', '', targets.size + ' 个上游地址'));
-  if (local) dest.append(node(targets.size ? 'small' : 'span', '', '本地响应'));
+  if (targets.size > 1) dest.append(node('span', '', tr('{0} 个上游地址', targets.size)));
+  if (local) dest.append(node(targets.size ? 'small' : 'span', '', tr('本地响应')));
   return dest;
 }
 function rowTitle(symbol, title, aliases, subtitle) {
   const name = node('span', 'name'), text = node('span', '', title);
   if (subtitle) text.append(node('small', '', subtitle));
   if (aliases.length) {
-    const summary = symbol === 'chevron' ? aliases.length + ' 个别名'
-      : '别名 · ' + aliases[0] + (aliases.length > 1 ? ' +' + (aliases.length - 1) : '');
+    const summary = symbol === 'chevron' ? tr('{0} 个别名', aliases.length)
+      : tr('别名') + ' · ' + aliases[0] + (aliases.length > 1 ? ' +' + (aliases.length - 1) : '');
     const alias = node('small', '', summary);
     alias.title = aliases.join(', ');
     text.append(alias);
@@ -172,7 +171,7 @@ function makeRow(name, match, dest, action) {
       if (errors !== lastErrors) failures.textContent = errors ? '5xx · ' + fmt(errors) : '';
       if (condition !== lastHealth) {
         health.className = 'badge ' + condition;
-        label.textContent = statusNames[condition];
+        label.textContent = tr(statusNames[condition]);
       }
       lastRequests = requests;
       lastErrors = errors;
@@ -183,7 +182,7 @@ function makeRow(name, match, dest, action) {
 function ruleRow({ route: r, index }, single) {
   const p = r.rule.policy || {};
   const match = node('span', 'domain', r.path);
-  match.append(node('small', '', p.exact ? '精确' : p.pattern != null ? '正则 · ' + p.pattern : '前缀'));
+  match.append(node('small', '', p.exact ? tr('精确') : p.pattern != null ? tr('正则') + ' · ' + p.pattern : tr('前缀')));
   const symbol = p.trusted_only ? 'shield' : single ? 'browser' : 'branch';
   const subtitle = single && r.name !== r.host && r.name !== r.host + r.path ? r.name : '';
   const name = rowTitle(symbol, single ? r.host : r.name, r.aliases, subtitle);
@@ -211,14 +210,14 @@ function makeSite(host, rules, { expanded = false, folded = false } = {}) {
     });
     site.children.id = 'rules-' + rules[0].index;
     site.row.button.setAttribute('aria-controls', site.children.id);
-    site.match.title = '筛选时显示匹配数与规则总数，请求数和状态汇总整个站点';
+    site.match.title = tr('筛选时显示匹配数与规则总数，请求数和状态汇总整个站点');
     line.append(site.row.button);
     box.append(site.children);
   }
   if (!$('new').hidden) {
     const add = node('button', 'icon plain addRule');
     add.type = 'button';
-    add.title = '为 ' + host + ' 新增规则';
+    add.title = tr('为 {0} 新增规则', host);
     add.setAttribute('aria-label', add.title);
     add.append(icon('plus'));
     add.onclick = () => openRoute(null, host);
@@ -277,7 +276,7 @@ function drawSite(site, query, filter, reset) {
     const open = site.filtering ? !site.folded : site.expanded;
     children.hidden = !open;
     site.row.button.setAttribute('aria-expanded', open);
-    site.match.textContent = (hits === rules.length ? '' : hits + ' / ') + rules.length + ' 条规则';
+    site.match.textContent = (hits === rules.length ? '' : hits + ' / ') + tr('{0} 条规则', rules.length);
     site.row.update(requests, failures, health);
     if (!open) return hits;
   }
@@ -300,13 +299,13 @@ function drawTable(event) {
     if (hits) visible++;
     matches += hits;
   }
-  $('count').textContent = visible + ' 个站点 · ' + matches + ' 条规则';
+  $('count').textContent = tr('{0} 个站点', visible) + ' · ' + tr('{0} 条规则', matches);
   $('empty').hidden = !!visible;
   $('empty').textContent = state.routes.length
-    ? '没有匹配的路由'
+    ? tr('没有匹配的路由')
     : $('new').hidden
-      ? '当前授权范围内没有路由'
-      : '还没有路由，点击「新建路由」连接第一个上游。';
+      ? tr('当前授权范围内没有路由')
+      : tr('还没有路由，点击「新建路由」连接第一个上游。');
 }
 function chart(total, reset) {
   const now = performance.now() / 1000;
@@ -329,10 +328,11 @@ function chart(total, reset) {
   $('point').setAttribute('visibility', 'visible');
 }
 function uptime(t = 0) {
+  const [day, hour, minute, second] = i18n.isEnglish() ? ['d ', 'h ', 'm', 's'] : [' 天 ', ' 小时 ', ' 分钟', ' 秒'];
   return (
-    (t >= 86400 ? Math.floor(t / 86400) + ' 天 ' : '') +
-    (t >= 3600 ? (Math.floor(t / 3600) % 24) + ' 小时 ' : '') +
-    (t >= 60 ? (Math.floor(t / 60) % 60) + ' 分钟' : t + ' 秒')
+    (t >= 86400 ? Math.floor(t / 86400) + day : '') +
+    (t >= 3600 ? (Math.floor(t / 3600) % 24) + hour : '') +
+    (t >= 60 ? (Math.floor(t / 60) % 60) + minute : t + second)
   );
 }
 function metrics(reset) {
@@ -345,8 +345,8 @@ function metrics(reset) {
   $('inflight').textContent = fmt(total('active'));
   $('errors').textContent = fmt(total('failures'));
   fleet.diagnostics(state.routes);
-  $('uptime').textContent = '已运行 ' + uptime(state.uptime);
-  chart(requests, reset);
+  $('uptime').textContent = tr('已运行 {0}', uptime(state.uptime));
+  if (reset !== undefined) chart(requests, reset);
   drawTable();
 }
 function sync(data) {
@@ -359,16 +359,19 @@ function sync(data) {
   $('listeners').textContent = data.gateway
     ? [data.gateway.listen, data.gateway.https].filter(Boolean).join('  /  ')
     : data.node;
-  $('workers').textContent = data.workers + ' 个工作线程';
-  $('footer').textContent = '𝐗𝐀𝐁𝐂𝐈𝐎 · v' + state.build + '　·　配置版本 ' + state.version;
+  describeNode();
   $('raw').value = data.source ?? '';
   if (data.source != null) draft();
   $('rollback').disabled = !state.rollback;
   metrics(changed);
 }
+function describeNode() {
+  $('workers').textContent = tr('{0} 个工作线程', state.workers);
+  $('footer').textContent = '𝐗𝐀𝐁𝐂𝐈𝐎 · v' + state.build + ' · ' + tr('配置版本') + ' ' + state.version;
+}
 function connected(flag) {
   $('liveDot').className = 'dot ' + (flag ? 'up' : 'down');
-  $('connection').textContent = flag ? '运行中' : '未连接';
+  $('connection').textContent = flag ? tr('运行中') : tr('未连接');
 }
 async function refresh(force = false) {
   if (refreshing) {
@@ -386,7 +389,8 @@ async function refresh(force = false) {
     if (saving || rev !== state?.revision || peer !== fleet.selected) return;
     if (next.revision !== rev) {
       if (dirty || $('drawer').open) {
-        $('draftState').textContent = '已有新版本，发布前请刷新';
+        state.stale = true;
+        describeDraft();
         return;
       }
       const current = full ? next : await request(fleet.scoped('state'));
@@ -405,11 +409,11 @@ async function refresh(force = false) {
     connected(false);
     if (fleet.active && !state && ['routes', 'config'].includes(fleet.page)) {
       location.hash = 'nodes';
-      note(e.message);
+      note(problem(e.message));
     }
     if (force) {
-      if ($('auth').open) $('authError').textContent = e.message;
-      else note(e.message);
+      if ($('auth').open) describeLogin(e.message);
+      else note(problem(e.message));
     }
   } finally {
     refreshing = false;
@@ -422,22 +426,27 @@ async function refresh(force = false) {
 function draft() {
   dirty = $('raw').value !== state.source;
   $('discard').disabled = $('publish').disabled = !dirty;
-  $('draftState').textContent = dirty ? '尚未发布' : '已同步 · v' + state.version;
+  state.validation = null;
   const count = $('raw').value.split('\n').length;
   if ($('numbers').dataset.count != count) {
     $('numbers').textContent = Array.from({ length: count }, (_, i) => i + 1).join('\n');
     $('numbers').dataset.count = count;
   }
-  result(dirty ? '保存前会再次校验' : state.routes.length + ' 条路由已载入');
+  describeDraft();
 }
-function result(text, err = false) {
-  $('result').textContent = text;
-  $('result').classList.toggle('error', err);
+function describeDraft() {
+  $('draftState').textContent = state.stale ? tr('已有新版本，发布前请刷新')
+    : dirty ? tr('尚未发布') : tr('已同步') + ' · v' + state.version;
+  const check = state.validation;
+  $('result').classList.toggle('error', !!check?.error);
+  $('result').textContent = check?.error ? problem(check.error)
+    : check ? tr('校验通过 · {0} 条路由', check.count)
+    : dirty ? tr('保存前会再次校验') : tr('{0} 条路由已载入', state.routes.length);
 }
-function ask(title, text, ok) {
-  $('confirmTitle').textContent = title;
-  $('confirmText').textContent = text;
-  $('confirmOk').textContent = ok;
+function ask(title, text, ok, ...args) {
+  $('confirmTitle').textContent = tr(title);
+  $('confirmText').textContent = tr(text, ...args);
+  $('confirmOk').textContent = tr(ok);
   const box = $('confirm');
   box.returnValue = '';
   box.showModal();
@@ -446,7 +455,7 @@ function ask(title, text, ok) {
 function openRoute(i, host = '') {
   if (dirty) {
     location.hash = 'config';
-    return note('请先保存或放弃 TOML 草稿');
+    return note(tr('请先保存或放弃 TOML 草稿'));
   }
   if (!state) return;
   index = i;
@@ -462,7 +471,7 @@ function openRoute(i, host = '') {
       max_body_mib: 200,
     };
   const local = r && !rule.targets.length;
-  $('editTitle').textContent = r ? '编辑规则' : host ? '新增规则' : '新建路由';
+  $('editTitle').textContent = r ? tr('编辑规则') : host ? tr('新增规则') : tr('新建路由');
   const form = $('editForm');
   for (const el of form.querySelectorAll('[name]')) {
     const value = rule[el.name] ?? '';
@@ -471,26 +480,26 @@ function openRoute(i, host = '') {
   $('targetField').hidden = $('limitField').hidden = !!local;
   form.elements.namedItem('targets').required = !local;
   const policy = rule.policy;
-  $('pathLabel').textContent = policy?.exact ? '精确路径' : '路径前缀';
+  $('pathLabel').textContent = policy?.exact ? tr('精确路径') : tr('路径前缀');
   $('advanced').hidden = !policy;
   if (policy) {
     const labels = [
       policy.pattern,
-      policy.exact ? '精确匹配' : '',
+      policy.exact ? tr('精确匹配') : '',
       policy.file,
       policy.acme ? 'ACME' : '',
       policy.redirect,
       policy.status ? 'HTTP ' + policy.status : '',
-      policy.max_body_kib ? policy.max_body_kib + ' KiB 请求上限' : '',
-      policy.public_cache ? '公开缓存' : '',
+      policy.max_body_kib ? tr('{0} KiB 请求上限', policy.max_body_kib) : '',
+      policy.public_cache ? tr('公开缓存') : '',
     ].filter(Boolean);
     $('policyHint').textContent =
-      (labels.length ? labels.join(' · ') + '。' : '') + '保存时保留高级策略，可在 TOML 中编辑。';
+      (labels.length ? labels.join(' · ') + (i18n.isEnglish() ? '. ' : '。') : '') + tr('保存时保留高级策略，可在 TOML 中编辑。');
   }
   const readOnly = fleet.readOnly || (fleet.active && !fleet.owner && local);
   $('remove').hidden = !r || readOnly;
   $('save').hidden = readOnly;
-  $('save').textContent = fleet.editor ? '提交草稿' : fleet.upstreamPolicy === 'smart' ? '提交变更' : '保存并生效';
+  $('save').textContent = fleet.editor ? tr('提交草稿') : fleet.upstreamPolicy === 'smart' ? tr('提交变更') : tr('保存并生效');
   $('jump').hidden = fleet.active && !fleet.owner;
   for (const item of form.querySelectorAll('[name]')) item.disabled = readOnly;
   for (const field of ['host', 'aliases', 'path', 'targets']) {
@@ -500,7 +509,7 @@ function openRoute(i, host = '') {
   $('nodeDetail').replaceChildren(
     ...(r?.targets || []).map((t) => {
       const d = node('div', '');
-      d.append(node('b', 'dot ' + t.health), t.addr + ' · ' + statusNames[t.health]);
+      d.append(node('b', 'dot ' + t.health), t.addr + ' · ' + tr(statusNames[t.health]));
       return d;
     }),
   );
@@ -523,7 +532,7 @@ function automaticName(host, path) {
 function nameHint() {
   const form = $('editForm').elements;
   const host = form.host.value.trim(), path = form.path.value.trim();
-  form.namedItem('name').placeholder = host && path ? '自动 · ' + automaticName(host, path) : '留空自动生成';
+  form.namedItem('name').placeholder = host && path ? tr('自动 · {0}', automaticName(host, path)) : tr('留空自动生成');
 }
 $('editForm').elements.host.oninput = $('editForm').elements.path.oninput = nameHint;
 async function update(path, body = {}, inDrawer = false) {
@@ -539,15 +548,19 @@ async function update(path, body = {}, inDrawer = false) {
       return;
     }
     if (path === 'validate') {
-      result('校验通过 · ' + res.count + ' 条路由');
+      state.validation = { count: res.count };
+      describeDraft();
       return;
     }
     if (inDrawer) $('drawer').close();
     sync(res);
-    note('版本 ' + res.version + ' 已生效');
+    note(tr('版本 {0} 已生效', res.version));
   } catch (e) {
-    if (inDrawer) $('editError').textContent = e.message;
-    else result(e.message, true);
+    if (inDrawer) $('editError').textContent = problem(e.message);
+    else if (state) {
+      state.validation = { error: e.message };
+      describeDraft();
+    }
   } finally {
     saving = false;
     action.disabled = !inDrawer && !dirty;
@@ -571,8 +584,9 @@ $('remove').onclick = async () => {
   if (
     await ask(
       '删除路由',
-      '确定删除「' + state.routes[index].name + '」？新请求将立即停止匹配这条规则。',
+      '确定删除「{0}」？新请求将立即停止匹配这条规则。',
       '删除',
+      state.routes[index].name,
     )
   )
     update('config', { edit: { index } }, true);
@@ -613,10 +627,10 @@ $('discard').onclick = async () => {
 $('copy').onclick = async () => {
   try {
     await navigator.clipboard.writeText($('raw').value);
-    note('已复制配置');
+    note(tr('已复制配置'));
   } catch {
     $('raw').select();
-    note('已选中配置，请使用系统复制快捷键');
+    note(tr('已选中配置，请使用系统复制快捷键'));
   }
 };
 $('validate').onclick = () => update('validate', { source: $('raw').value });
@@ -637,14 +651,14 @@ $('access').onsubmit = async (e) => {
   submit.disabled = true;
   const token = $('token').value.trim();
   $('token').value = '';
-  $('authError').textContent = '';
+  describeLogin('');
   const remember = !$('rememberRow').hidden && $('remember').checked;
   try {
     if (remember) await request('session', null, 'POST', token);
     else auth = token;
     await refresh(true);
   } catch (e) {
-    $('authError').textContent = e.message;
+    describeLogin(e.message);
   } finally {
     submit.disabled = false;
   }
@@ -657,7 +671,7 @@ $('logout').onclick = async () => {
     auth = '';
     location.reload();
   } catch (e) {
-    note('退出失败，请重试。' + e.message);
+    note(tr('退出失败，请重试。{0}', problem(e.message)));
   }
 };
 function navigate() {
@@ -719,6 +733,18 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     $('publish').click();
   }
+});
+i18n.onChange(() => {
+  describeLogin();
+  $('toast').hidden = true;
+  if (!$('liveDot').classList.contains('pending')) connected($('liveDot').classList.contains('up'));
+  if (state) {
+    state.sites = groupSites(state.routes, state.sites);
+    describeNode();
+    if (state.source != null) describeDraft();
+    metrics();
+  }
+  fleet.localize();
 });
 fleet.init();
 navigate();

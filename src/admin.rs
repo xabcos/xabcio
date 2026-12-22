@@ -47,6 +47,7 @@ fn asset(path: &str, console: bool) -> Option<Reply> {
             "text/html; charset=utf-8",
             include_bytes!("../web/index.html"),
         ),
+        "/i18n.js" => (JS, include_bytes!("../web/i18n.js")),
         "/app.js" => (JS, include_bytes!("../web/app.js")),
         "/fleet.js" => (JS, include_bytes!("../web/fleet.js")),
         "/style.css" => (

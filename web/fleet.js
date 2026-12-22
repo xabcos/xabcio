@@ -6,6 +6,7 @@ const fleet = (() => {
     selected = '',
     issuedKey = '',
     page,
+    panel,
     last = 0;
   const pages = {
     overview: ['网关概览', '所有在线节点的实时流量与运行状态'],
@@ -25,9 +26,12 @@ const fleet = (() => {
     failed: ['发布失败', 'down'],
     conflict: ['版本冲突', 'down'],
   };
-  const status = (name) => changes[name] ?? [name, 'down'];
-  const connection = (n) => (n.online ? badge('在线', 'up') : badge('离线', 'down'));
-  const date = (t) => (t ? new Date(t * 1000).toLocaleString('zh-CN', { hour12: false }) : '—');
+  const status = (name) => {
+    const [label, style] = changes[name] ?? [name, 'down'];
+    return [tr(label), style];
+  };
+  const connection = (n) => (n.online ? badge(tr('在线'), 'up') : badge(tr('离线'), 'down'));
+  const { date } = i18n;
   const label = (id) => nodes.find((n) => n.id === id)?.name || id;
   const compact = (id) => (id === 'owner' ? 'Owner' : id?.slice(-8) || '—');
   const split = (s) =>
@@ -42,15 +46,15 @@ const fleet = (() => {
   const policies = { smart: '智能授权', exact: '指定上游', existing: '仅现有绑定' };
   const draft = (c) => c.status === 'draft' || c.status === 'review';
   function btn(text, fn, style = 'outline') {
-    const b = node('button', style, text);
+    const b = node('button', style, tr(text));
     b.type = 'button';
     b.onclick = async () => {
       b.disabled = true;
       try {
         await fn();
       } catch (e) {
-        if ($('details').open) $('detailError').textContent = e.message;
-        else note(e.message);
+        if ($('details').open) $('detailError').textContent = problem(e.message);
+        else note(problem(e.message));
       } finally {
         b.disabled = false;
       }
@@ -62,12 +66,13 @@ const fleet = (() => {
     if (detail) c.append(node('small', '', detail));
     return c;
   }
-  function table(labels, rows, empty) {
+  function table(columns, rows, empty) {
     const box = node('div', 'table report');
     if (!rows.length) {
-      box.append(node('div', 'quiet', empty));
+      box.append(node('div', 'quiet', tr(empty)));
       return box;
     }
+    const labels = columns.map(i18n.column);
     const t = node('table'),
       header = t.createTHead().insertRow();
     for (const title of labels) header.append(node('th', '', title));
@@ -106,12 +111,11 @@ const fleet = (() => {
       ];
       if (values.some(Boolean)) rows.push([cell(r.name, r.host + r.path), ...values.map(fmt)]);
     }
-    $('signals').textContent =
-      '流式连接 ' + fmt(streams) + '　·　429 响应 ' + fmt(limited) + '　·　无状态码 ' + fmt(missing);
+    $('signals').textContent = tr('流式连接 {0} · 429 响应 {1} · 无状态码 {2}', fmt(streams), fmt(limited), fmt(missing));
     if (box.open) {
       $('breakdown').replaceChildren(
         table(
-          ['路由', '处理中', '流式连接', '上游 429', '网关 429', '上游 5xx', '网关 5xx', '无状态码'],
+          ['路由名称', '处理中', '流式连接', '上游 429', '网关 429', '上游 5xx', '网关 5xx', '无状态码'],
           rows,
           '当前没有在途请求，也没有记录到 429、5xx 或缺少状态码的请求',
         ),
@@ -121,7 +125,7 @@ const fleet = (() => {
   function pick(id) {
     if (dirty && selected !== id) {
       $('peer').value = selected;
-      note('请先保存或放弃 TOML 草稿');
+      note(tr('请先保存或放弃 TOML 草稿'));
       return false;
     }
     if (selected !== id) {
@@ -153,7 +157,7 @@ const fleet = (() => {
               },
               'plain',
             )
-          : cell('已断开'),
+          : cell(tr('已断开')),
       ]),
       '暂无已登记的节点',
     );
@@ -169,7 +173,7 @@ const fleet = (() => {
           n.build || n.last_report?.build || '—',
           n.workers,
           n.online ? uptime(n.uptime) : '—',
-          rev ? cell((n.online ? '当前' : '上次') + ' · ' + rev.slice(-9), '') : '—',
+          rev ? cell((n.online ? tr('当前') : tr('上次')) + ' · ' + rev.slice(-9), '') : '—',
         ];
       }),
       '暂无已登记的节点',
@@ -180,48 +184,47 @@ const fleet = (() => {
     const totals = (key) => fmt(online.reduce((v, n) => v + n[key], 0));
     const metrics = node('div', 'metrics totals');
     for (const [t, v] of [
-      ['在线节点', online.length + ' / ' + items.length],
-      ['路由', totals('routes')],
-      ['累计请求', totals('requests')],
-      ['处理中', totals('active')],
-      ['5xx 响应', totals('failures')],
+      [tr('在线节点'), online.length + ' / ' + items.length],
+      [tr('路由'), totals('routes')],
+      [tr('累计请求'), totals('requests')],
+      [tr('处理中'), totals('active')],
+      [tr('5xx 响应'), totals('failures')],
     ]) {
       const m = node('div');
       m.append(node('span', '', t), node('strong', '', v));
       metrics.append(m);
     }
     const label = node('div', 'toolbar');
-    label.append(node('h2', '', '节点运行情况'));
+    label.append(node('h2', '', tr('节点运行情况')));
     return [metrics, label, showNodes(items)];
   }
   function validity(expires) {
     const remaining = expires * 1000 - Date.now();
-    if (remaining <= 0) return badge('已过期', 'down');
+    if (remaining <= 0) return badge(tr('已过期'), 'down');
     const days = Math.floor(remaining / 86400000);
-    return badge(days ? days + ' 天' : '不足 1 天', days < 30 ? 'pending' : 'up');
+    return badge(days ? tr('{0} 天', days) : tr('不足 1 天'), days < 30 ? 'pending' : 'up');
   }
-  async function certificates(items) {
-    const lists = await Promise.all(
-      items.map(async (n) => {
+  async function loadCertificates(items) {
+    const lists = await Promise.all(items.map((n) => n.online ? request('certificates?node=' + n.id) : null));
+    for (const certs of lists) certs?.sort((a, b) => a.expires_at - b.expires_at);
+    return () => {
+      const rows = items.flatMap((n, i) => {
         if (!n.online) return [[n.name, connection(n), '—', '—']];
-        const certs = await request('certificates?node=' + n.id);
-        return certs
-          .sort((a, b) => a.expires_at - b.expires_at)
-          .map((c) => [
-            cell(c.host, n.name),
-            c.admin ? '管理入口' : c.mtls ? '双向 TLS' : 'HTTPS',
-            date(c.expires_at),
-            validity(c.expires_at),
-          ]);
-      }),
-    );
-    return table(['域名', '用途', '到期时间', '剩余有效期'], lists.flat(), '未加载 TLS 证书');
+        return lists[i].map((c) => [
+          cell(c.host, n.name),
+          c.admin ? tr('管理入口') : c.mtls ? tr('双向 TLS') : 'HTTPS',
+          date(c.expires_at),
+          validity(c.expires_at),
+        ]);
+      });
+      return [table(['域名', '用途', '到期时间', '剩余有效期'], rows, '未加载 TLS 证书')];
+    };
   }
   function history(items) {
     return table(
       ['变更', '节点', '提交者', '更新时间', '状态', ''],
       items.map((c) => [
-        cell(c.rollback_of ? '回滚' : '配置发布', compact(c.id)),
+        cell(c.rollback_of ? tr('回滚') : tr('配置发布'), compact(c.id)),
         label(c.node),
         compact(c.author),
         date(c.updated_at),
@@ -234,17 +237,16 @@ const fleet = (() => {
   function details(c) {
     const { id } = c;
     $('changeTitle').textContent = label(c.node) + ' · ' + status(c.status)[0];
-    $('changeInfo').textContent =
-      '提交者 ' + compact(c.author) + '　执行者 ' + compact(c.operator) + '　' + date(c.updated_at);
-    $('detailError').textContent = c.reason || '';
+    $('changeInfo').textContent = tr('提交者 {0}　执行者 {1}　{2}', compact(c.author), compact(c.operator), date(c.updated_at));
+    $('detailError').textContent = problem(c.reason || '');
     const diff = $('diff'),
       tools = $('changeTools');
     diff.replaceChildren();
     const review = c.status === 'review';
     if (review) {
-      diff.append(node('p', '', '上游绑定超出可信服务范围，目前仅通过静态检查。请核对域名、路径和地址。Owner 批准后，节点将校验并发布。'));
+      diff.append(node('p', '', tr('上游绑定超出可信服务范围，目前仅通过静态检查。请核对域名、路径和地址。Owner 批准后，节点将校验并发布。')));
     }
-    if (!c.diff.length) diff.append(node('p', '', '未检测到字段差异'));
+    if (!c.diff.length) diff.append(node('p', '', tr('未检测到字段差异')));
     for (const r of c.diff) {
       const block = node('section'),
         a = r.before || {},
@@ -252,15 +254,15 @@ const fleet = (() => {
       if (a.route_order) {
         const order = (side) => side.route_order.map((r) => r.name + ' (' + r.id + ')').join(' → ');
         block.append(
-          node('h3', '', '路由顺序'),
-          node('small', '', '同优先级的规则按配置顺序匹配，先匹配的规则生效。'),
+          node('h3', '', tr('路由顺序')),
+          node('small', '', tr('同优先级的规则按配置顺序匹配，先匹配的规则生效。')),
           node('pre', 'removed', '− ' + order(a)),
           node('pre', 'added', '+ ' + order(b)),
         );
         diff.append(block);
         continue;
       }
-      block.append(node('h3', '', b.name || a.name || '网关'));
+      block.append(node('h3', '', b.name || a.name || tr('网关')));
       if (review && b.host) {
         const hosts = [b.host, ...(b.aliases || [])].join(', ');
         block.append(node('pre', '', [hosts + ' ' + b.path, ...b.targets].join('\n')));
@@ -287,7 +289,7 @@ const fleet = (() => {
         await request('deployments/' + id + '/rollback', { revision: s.revision });
       }
       close();
-      note(action === 'cancel' ? '已取消草稿' : '配置已生效');
+      note(action === 'cancel' ? tr('已取消草稿') : tr('配置已生效'));
       refresh(true);
     };
     tools.replaceChildren(btn('关闭', close, 'plain'));
@@ -307,13 +309,13 @@ const fleet = (() => {
       ['密钥', '角色', '节点与域名', '有效期', ''],
       active.map((k) => [
         cell(k.name, compact(k.id)),
-        cell(k.role, k.role !== 'viewer' && policies[k.upstream_policy]),
+        cell(k.role[0].toUpperCase() + k.role.slice(1), k.role !== 'viewer' && tr(policies[k.upstream_policy])),
         cell(k.nodes.join(' · '), k.domains.join(', ')),
-        k.expires_at ? date(k.expires_at) : '长期有效',
+        k.expires_at ? date(k.expires_at) : tr('长期有效'),
         btn(
           '撤销',
           async () => {
-            if (!(await ask('撤销密钥', '将立即删除「' + k.name + '」及关联会话。此操作无法撤回。', '撤销'))) return;
+            if (!(await ask('撤销密钥', '将立即删除「{0}」及关联会话。此操作无法撤回。', '撤销', k.name))) return;
             await request('keys/' + k.id, null, 'DELETE');
             refresh(true);
           },
@@ -328,14 +330,14 @@ const fleet = (() => {
     const viewer = role.value === 'viewer';
     const exact = !viewer && policy.value === 'exact';
     $('upstreamOptions').hidden = viewer;
-    $('policyLabel').textContent = viewer ? '' : policies[policy.value];
+    $('policyLabel').textContent = viewer ? '' : tr(policies[policy.value]);
     $('exactTargets').hidden = !exact;
     targets.required = exact;
     $('upstreamHint').textContent = {
-      smart: role.value === 'editor' ? '可发现可信服务。所有变更由 Owner 审核发布。' :
-        '可发布可信服务。其他上游仅能提交草稿，由 Owner 审核发布。',
-      exact: '新增或更换绑定时，只能使用下方地址。',
-      existing: '可调整路由参数或删除路由，不能新增或更换绑定。',
+      smart: role.value === 'editor' ? tr('可发现可信服务。所有变更由 Owner 审核发布。') :
+        tr('可发布可信服务。其他上游仅能提交草稿，由 Owner 审核发布。'),
+      exact: tr('新增或更换绑定时，只能使用下方地址。'),
+      existing: tr('可调整路由参数或删除路由，不能新增或更换绑定。'),
     }[policy.value];
   }
   function create() {
@@ -381,7 +383,7 @@ const fleet = (() => {
       const res = await request('keys', grant);
       refresh(true);
       if (!$('keyBox').open) {
-        if (owner()) note('「' + grant.name + '」已创建。窗口已关闭，如需复制请撤销后重新创建。');
+        if (owner()) note(tr('「{0}」已创建。窗口已关闭，如需复制请撤销后重新创建。', grant.name));
         return;
       }
       issuedKey = res.token;
@@ -390,22 +392,20 @@ const fleet = (() => {
       $('agentPrompt').value = agentPrompt();
       $('copyAgent').focus();
     } catch (err) {
-      if ($('keyBox').open) $('grantError').textContent = err.message;
-      else if (owner()) note('创建结果未确认，请先刷新密钥列表。');
+      if ($('keyBox').open) $('grantError').textContent = problem(err.message);
+      else if (owner()) note(tr('创建结果未确认，请先刷新密钥列表。'));
     } finally {
       $('createKey').disabled = b.disabled = false;
     }
   }
   function agentPrompt(key = 'xio_••••••••') {
-    return `请帮我管理 XABCIO 流量网关。
-先阅读 ${$('agentGuide').href}
-再用以下请求确认授权范围。
-
-GET ${location.origin}/api/me
-Authorization: Bearer ${key}
-
-密钥仅限本站，勿写入回复、日志或代码。
-若未指定任务，请简述权限并等我指示。`;
+    const intro = i18n.isEnglish()
+      ? 'Help me manage the XABCIO traffic gateway.\nRead ' + $('agentGuide').href + '\nThen check your permissions with this request.'
+      : '请帮我管理 XABCIO 流量网关。\n先阅读 ' + $('agentGuide').href + '\n再用以下请求确认授权范围。';
+    const limits = i18n.isEnglish()
+      ? 'Use this key only on this site. Never include it in replies, logs or code.\nIf no task is specified, summarize your permissions and wait for instructions.'
+      : '密钥仅限本站，勿写入回复、日志或代码。\n若未指定任务，请简述权限并等我指示。';
+    return `${intro}\n\nGET ${location.origin}/api/me\nAuthorization: Bearer ${key}\n\n${limits}`;
   }
   async function copyKey(forAgent) {
     const key = issuedKey;
@@ -416,13 +416,13 @@ Authorization: Bearer ${key}
       await navigator.clipboard.writeText(text);
       if (key !== issuedKey) return;
       field.value = agentPrompt();
-      $('copyStatus').textContent = forAgent ? '已复制指令和密钥，粘贴后即可补充任务。' : '已复制密钥。';
+      $('copyStatus').textContent = forAgent ? tr('已复制指令和密钥，粘贴后即可补充任务。') : tr('已复制密钥。');
     } catch {
       if (key !== issuedKey || !$('keyBox').open) return;
       field.value = text;
       field.focus();
       field.select();
-      $('copyStatus').textContent = '浏览器未允许自动复制，请手动复制已选中的内容。';
+      $('copyStatus').textContent = tr('浏览器未允许自动复制，请手动复制已选中的内容。');
     }
   }
   function clearKey() {
@@ -447,7 +447,7 @@ Authorization: Bearer ${key}
       ['时间', '操作', '执行者', '节点', '对象 ID'],
       list.map((e) => [
         date(e.at),
-        captions[e.action] || e.action,
+        i18n.event(captions[e.action]) || e.action,
         compact(e.actor),
         label(e.node) || '—',
         compact(e.id),
@@ -470,6 +470,7 @@ Authorization: Bearer ${key}
       else a.removeAttribute('aria-current');
     }
     requestAnimationFrame(revealTab);
+    panel = null;
     const list = !!pages[page];
     $('routes').hidden = list || page === 'config';
     $('config').hidden = list || page !== 'config';
@@ -481,12 +482,37 @@ Authorization: Bearer ${key}
     if (!selected && !list) pick((nodes.find((n) => n.online) || nodes[0])?.id || '');
     $('peer').value = selected;
     if (list) {
-      [$('pageTitle').textContent, $('caption').textContent] = pages[page];
+      describePage();
       $('createKey').hidden = page !== 'keys';
       $('agentGuide').hidden = page !== 'keys';
       $('panel').replaceChildren();
     }
     last = 0;
+  }
+  function describePage() {
+    const [title, caption] = pages[page];
+    $('footer').textContent = '𝐗𝐀𝐁𝐂𝐈𝐎 · Control';
+    $('pageTitle').textContent = tr(title);
+    $('caption').textContent = page === 'overview' && selected
+      ? tr('{0} 的实时流量与运行状态', label(selected)) : tr(caption);
+  }
+  function localize() {
+    requestAnimationFrame(revealTab);
+    if (!active() || !$('peer').length) return;
+    $('peer').options[0].textContent = tr('全部节点');
+    $('routesLink').textContent = tr('路由');
+    $('configLink').textContent = tr('配置');
+    if (pages[page]) describePage();
+    if (panel) $('panel').replaceChildren(...panel());
+  }
+  // Keep just the current page's data so a language change never issues a request.
+  async function loadPage(at, items) {
+    if (at === 'overview') return () => overview(items);
+    if (at === 'nodes') return () => [inventory()];
+    if (at === 'certificates') return loadCertificates(items);
+    const list = await request(at === 'deployments' ? scoped('changes') : at);
+    const render = { keys: keyList, events, deployments: history }[at];
+    return () => [render(list)];
   }
   async function ready(force) {
     const initial = !user;
@@ -495,16 +521,14 @@ Authorization: Bearer ${key}
       if (active()) {
         nodes = await request('nodes');
         if (nodes.length === 1) selected = nodes[0].id;
-        $('peer').replaceChildren(new Option('全部节点', ''), ...nodes.map((n) => new Option(n.name, n.id)));
+        $('peer').replaceChildren(new Option('', ''), ...nodes.map((n) => new Option(n.name, n.id)));
         document.body.classList.add('managed');
         document
           .querySelectorAll('[data-fleet]')
           .forEach((a) => (a.hidden = a.dataset.fleet === 'owner' && !owner()));
         $('configLink').hidden = !owner();
         $('new').hidden = user.role === 'viewer' || user.upstream_policy === 'existing';
-        $('routesLink').textContent = '路由';
-        $('configLink').textContent = '配置';
-        $('footer').textContent = '𝐗𝐀𝐁𝐂𝐈𝐎 · Control';
+        localize();
         document.querySelector('.brand').href = '#overview';
         main.hidden = false;
         $('logout').hidden = false;
@@ -525,32 +549,11 @@ Authorization: Bearer ${key}
     if (!force && Date.now() - last < (['overview', 'nodes'].includes(at) ? 1900 : 9500)) return false;
     if (!initial) nodes = await request('nodes');
     const items = nodes.filter((n) => !filter || filter === n.id);
-    let out;
-    switch (at) {
-      case 'overview':
-        out = overview(items);
-        break;
-      case 'nodes':
-        out = [inventory()];
-        break;
-      case 'keys':
-        out = [keyList(await request('keys'))];
-        break;
-      case 'events':
-        out = [events(await request('events'))];
-        break;
-      case 'certificates':
-        out = [await certificates(items)];
-        break;
-      case 'deployments':
-        out = [history(await request(scoped('changes')))];
-        break;
-    }
+    const render = await loadPage(at, items);
     if (page === at && selected === filter && user) {
-      $('caption').textContent =
-        at === 'overview' && selected ? label(selected) + ' 的实时流量与运行状态' : pages[at][1];
-      $('panel').replaceChildren(...out);
-      $('footer').textContent = '𝐗𝐀𝐁𝐂𝐈𝐎 · Control';
+      panel = render;
+      describePage();
+      $('panel').replaceChildren(...panel());
       connected(true);
       last = Date.now();
     }
@@ -576,7 +579,7 @@ Authorization: Bearer ${key}
       }
       const d = await request('changes', p);
       if (!canPublish() || d.requires_owner) {
-        note('草稿已提交，等待 Owner 审核');
+        note(tr('草稿已提交，等待 Owner 审核'));
         location.hash = 'deployments';
         return;
       }
@@ -587,7 +590,7 @@ Authorization: Bearer ${key}
   async function services(editable) {
     const field = $('serviceField'), select = $('serviceSelect');
     field.hidden = true;
-    const prompt = new Option('选择服务填入上游地址', '');
+    const prompt = new Option(tr('选择服务填入上游地址'), '');
     select.replaceChildren(prompt);
     if (!editable || !user?.permissions?.includes('services.read')) return;
     try {
@@ -598,7 +601,7 @@ Authorization: Bearer ${key}
       }
       field.hidden = select.length === 1;
     } catch (err) {
-      if (prompt.isConnected && $('drawer').open) $('editError').textContent = err.message;
+      if (prompt.isConnected && $('drawer').open) $('editError').textContent = problem(err.message);
     }
   }
   function init() {
@@ -634,6 +637,7 @@ Authorization: Bearer ${key}
   function reset() {
     $('diagnostics').open = false;
     diagnostics([]);
+    panel = null;
     user = null;
     selected = '';
     nodes = [];
@@ -647,6 +651,7 @@ Authorization: Bearer ${key}
   }
   return {
     init,
+    localize,
     diagnostics,
     reset,
     navigate,

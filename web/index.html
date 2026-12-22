@@ -9,6 +9,7 @@
     <link rel="icon" href="/mark.svg" type="image/svg+xml" sizes="any" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
     <link rel="stylesheet" href="/style.css" />
+    <script src="/i18n.js" defer></script>
     <script src="/fleet.js" defer></script>
     <script src="/app.js" defer></script>
   </head>
@@ -33,6 +34,7 @@
           <span class="connection"
             ><b class="dot pending" id="liveDot"></b><span id="connection">正在连接</span></span
           >
+          <button type="button" class="icon language" aria-label="Switch to English">EN</button>
           <a
             class="icon"
             href="https://github.com/xabcos/xabcio"
@@ -199,13 +201,14 @@
         <img src="/mark.svg" width="46" height="46" alt="" />
         <h2>连接到 𝐗𝐀𝐁𝐂𝐈𝐎</h2>
         <p id="authHint">密钥仅在当前页面有效，刷新后需重新输入。</p>
-        <label>管理密钥<input type="password" id="token" autocomplete="off" required /></label>
+        <label>访问密钥<input type="password" id="token" autocomplete="off" required /></label>
         <label id="rememberRow" hidden>
           <input type="checkbox" id="remember" checked />在此设备上保持登录 30 天
         </label>
         <div id="authError" class="error" role="alert"></div>
         <button class="primary">连接网关<i data-icon="arrow"></i></button>
       </form>
+      <button type="button" class="icon language" aria-label="Switch to English">EN</button>
     </dialog>
     <dialog id="drawer">
       <form id="editForm">

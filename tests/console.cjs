@@ -12,6 +12,7 @@ const fs = require('node:fs');
     context = await chromium.launchPersistentContext(process.argv[3], {
       args: ['--no-proxy-server', '--host-resolver-rules=MAP ' + domain + ' 127.0.0.1:' + process.argv[2]],
       ignoreHTTPSErrors: true,
+      locale: 'en-US',
       colorScheme: 'light',
       viewport: { width: 1360, height: 850 },
     });
@@ -80,6 +81,15 @@ const fs = require('node:fs');
     await current('config');
     const draft = (await page.inputValue('#raw')) + '\n# mobile draft';
     await page.fill('#raw', draft);
+    await page.click('header .language');
+    assert.equal(await page.textContent('#draftState'), 'Unpublished changes');
+    await fit();
+    await page.click('#reload');
+    assert.match(await page.textContent('#confirmText'), /takes effect immediately/);
+    await page.click('#confirm [value=cancel]');
+    assert.equal(await page.inputValue('#raw'), draft);
+    assert(await page.isEnabled('#publish'));
+    await page.click('header .language');
     const heading = await page.locator('#config h1').boundingBox();
     await swipe(240, heading.y + heading.height / 2, -150);
     assert.equal(new URL(page.url()).hash, '#config');
@@ -199,6 +209,13 @@ const fs = require('node:fs');
     await toggle.click();
     await page.fill('#search', 'HISTORY.EXAMPLE');
     assert.equal(await rules.count(), 1);
+    await page.click('header .language');
+    assert.equal(await page.inputValue('#peer'), 'alpha');
+    assert.equal(await page.inputValue('#search'), 'HISTORY.EXAMPLE');
+    assert.equal(await page.textContent('#count'), '1 site · 1 rule');
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    assert.match(await rules.first().textContent(), /历史记录/);
+    await page.click('header .language');
     await rules.first().click();
     assert.equal(await page.inputValue('#editForm [name=name]'), '历史记录');
     await page.click('#cancel');
@@ -227,10 +244,15 @@ const fs = require('node:fs');
     await openBrowser();
     await page.waitForSelector('#remember');
     assert(await page.isChecked('#remember'));
+    assert.equal(await page.getAttribute('html', 'lang'), 'zh-CN');
     await shot('login');
+    await page.click('#auth .language');
+    assert.equal(await page.getAttribute('html', 'lang'), 'en');
+    assert.match(await page.title(), /Traffic Gateway/);
     await page.fill('#token', 'invalid');
     await page.click('#access button');
     await page.waitForSelector('#authError:not(:empty)');
+    assert.match(await page.textContent('#authError'), /key/i);
     assert(!(await cookie()));
     await page.fill('#token', token);
     await page.click('#access button');
@@ -244,6 +266,9 @@ const fs = require('node:fs');
     assert(!storage.includes(token) && !storage.includes(saved.value));
     await page.reload();
     await page.waitForSelector('#panel tbody tr');
+    assert.equal(await page.textContent('#pageTitle'), 'Gateway overview');
+    await page.click('header .language');
+    assert.equal(await page.textContent('#pageTitle'), '网关概览');
     const loads = await page.evaluate(() =>
       performance.getEntriesByName(location.origin + '/api/nodes').length,
     );
@@ -285,6 +310,10 @@ const fs = require('node:fs');
     await page.locator('#panel tr', { hasText: 'expired.example' }).getByText('已过期').waitFor();
     await page.unroute(certs);
     await go('keys');
+    await page.click('header .language');
+    assert.match(await page.textContent('#footer'), /Control$/);
+    assert.equal(await page.textContent('#createKey'), 'Create key');
+    await page.click('header .language');
     await page.click('#createKey');
     await page.fill('#keyForm input[name=name]', 'Browser QA');
     await page.fill('#keyForm input[name=domains]', 'api.alpha.example');

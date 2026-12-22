@@ -4,6 +4,8 @@
 
 XABCIO 是基于 [Pingora](https://github.com/cloudflare/pingora) 的 HTTP 流量网关。一个 Rust 二进制内置管理台，可独立运行，也可用一个 Control 管理多个 Node。
 
+控制台默认中文。点击登录框或控制台右上角的 **EN** 切换至英文，点击 **中文** 切回。浏览器会记住选择。切换时保留当前节点、筛选条件和配置草稿。
+
 每个 Node 从本地 TOML 构建路由快照。业务请求直接由 Node 转发，Control 离线时已有路由仍然可用。Control 用内嵌的 redb 保存授权、发布历史和审计记录。
 
 <picture>
