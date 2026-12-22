@@ -95,3 +95,7 @@ python3 tests/upgrade.py target/release/xabcio
 升级测试检查长连接在进程退出宽限期内能否完成。实际监听套接字交接需要在 Linux 上使用 `--systemd` 验证，见[受管 Node 热升级](deploy/README.md#受管-node-热升级)。
 
 [部署与管理](deploy/README.md) · [从 Nginx 迁移](docs/migration.md) · [性能实测与复现](docs/performance.md)
+
+## 许可证
+
+XABCIO 采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）。

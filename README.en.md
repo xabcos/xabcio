@@ -54,3 +54,7 @@ python3 tests/upgrade.py target/release/xabcio
 ```
 
 The last command checks connection draining. On Linux with a user systemd instance, add `--systemd` to test listener handoff between processes.
+
+## License
+
+XABCIO is licensed under the [Apache License 2.0](LICENSE) (`Apache-2.0`).
