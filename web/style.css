@@ -678,6 +678,10 @@ dialog textarea {
   width: 100%;
   font-size: 14px;
 }
+#editForm [readonly] {
+  background: var(--muted);
+  color: var(--sub);
+}
 dialog textarea {
   height: auto;
   padding: 9px 12px;
@@ -1089,6 +1093,18 @@ dialog textarea {
   padding: 18px 0;
   gap: 15px;
 }
+#restrictions summary {
+  cursor: pointer;
+  font-size: 13px;
+}
+#policyLabel {
+  margin-left: 10px;
+  color: var(--sub);
+}
+#restrictions label {
+  margin-top: 14px;
+}
+#serviceSelect,
 #keyBox select {
   margin-top: 7px;
   width: 100%;

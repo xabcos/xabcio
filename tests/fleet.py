@@ -249,7 +249,12 @@ policy.status=204
             row = api(endpoint)["routes"][0]
             assert row["failures"] == 0
             assert "rule" not in row
+        (self.root / "services").mkdir()
         if os.environ.get("BROWSER_TEST"):
+            (self.root / "services/alpha.toml").write_text(
+                '[services.web]\ndomains=["api.alpha.example"]\n'
+                f'targets=["127.0.0.1:{self.up.server_port}"]\n'
+            )
             subprocess.run(
                 [
                     "node",
@@ -263,9 +268,10 @@ policy.status=204
                 timeout=75,
             )
         if os.environ.get("CHECK_DOCS"):
-            assert "XABCIO" in api("/llms.txt", key="").decode()
+            guide = api("/llms.txt", key="").decode()
+            assert "XABCIO" in guide and "/api/services" in guide and "requires_owner" in guide
             spec = api("/openapi.json", key="")
-            assert "/api/me" in spec["paths"] and not any(
+            assert {"/api/me", "/api/services"} <= spec["paths"].keys() and not any(
                 "/v1/" in p for p in spec["paths"]
             )
         # A valid CA alone must not admit an unregistered client.
@@ -547,6 +553,7 @@ policy.status=204
         assert api("/api/nodes", key=viewer)[0]["routes"] == 1
         api("/api/changes/" + a["id"], key=viewer, status=404)
         api("/api/changes/" + a["id"] + "/apply", {}, key=op, status=404)
+        self.upstreams(grant, viewer, op)
         self.stop("gamma")
         self.wait(2)
         api("/api/state?node=gamma", status=503)
@@ -572,6 +579,171 @@ policy.status=204
             assert secret.encode() not in database
             assert secret not in logs
         print("concurrent edits · offline isolation · secret hygiene · OK", flush=True)
+
+    def upstreams(self, grant, viewer, legacy):
+        api = self.api
+        target = f"127.0.0.1:{self.up.server_port}"
+        catalog = self.root / "services/beta.toml"
+        services = "/api/services?node=beta"
+        grant = dict(grant, role="operator", upstream_policy="smart")
+        for invalid in (
+            {"role": "viewer"},
+            {"targets": [target]},
+            {"upstream_policy": "any"},
+            {"upstream_policy": "exact"},
+            {"upstream_policy": "exact", "targets": ["localhost"]},
+            {"upstream_policy": "existing", "targets": [target]},
+            {"smart": True},
+        ):
+            api("/api/keys", {**grant, **invalid}, status=400)
+        smart = api("/api/keys", grant)["token"]
+        editor = api("/api/keys", dict(grant, role="editor"))["token"]
+        exact = api(
+            "/api/keys", dict(grant, upstream_policy="exact", targets=[target])
+        )["token"]
+        existing = api("/api/keys", dict(grant, upstream_policy="existing"))["token"]
+        assert api("/api/me", key=viewer)["upstream_policy"] == "existing"
+        assert api("/api/me", key=legacy)["upstream_policy"] == "exact"
+        assert "services.read" in api("/api/me", key=smart)["permissions"]
+        for key in (viewer, legacy, existing, exact):
+            api(services, key=key, status=403)
+        api("/api/services?node=alpha", key=smart, status=403)
+        assert api(services, key=smart) == {"node": "beta", "services": {}}
+
+        def state():
+            return api("/api/routes?node=beta", key=smart)
+
+        rev = state()["revision"]
+        rule = {
+            "name": "agent",
+            "host": "agent.beta.example",
+            "path": "/",
+            "targets": [target],
+        }
+
+        def propose(key=smart, status=200, dry_run=False, **changes):
+            body = {
+                "node": "beta",
+                "revision": rev,
+                "rule": {**rule, **changes},
+                "dry_run": dry_run,
+            }
+            return api("/api/changes", body, key=key, status=status)
+
+        propose(existing, 403)
+        propose(exact, 403, targets=["127.0.0.1:1"])
+        assert propose(exact, dry_run=True)["validation"] == "node"
+        propose(status=403, aliases=["outside.test"])
+        propose(status=422, targets=["missing-port"])
+        catalog.write_text("# No services registered yet\n")
+        assert api(services, key=smart)["services"] == {}
+        # Static validation must work without resolving an unknown address.
+        preview = propose(dry_run=True, targets=["unregistered.invalid:8080"])
+        assert (
+            preview["id"] is None
+            and preview["validation"] == "static"
+            and preview["requires_owner"]
+        )
+        assert not api("/api/changes", key=smart)
+        # Approval must still run Node checks, including its own listener ports.
+        blocked = propose(editor, targets=[f"127.0.0.1:{self.ports['beta']}"])
+        blocked_path = "/api/changes/" + blocked["id"]
+        api(blocked_path + "/apply", {}, status=422)
+        assert api(blocked_path)["status"] == "failed" and state()["revision"] == rev
+        pending = propose()
+        change = "/api/changes/" + pending["id"]
+        assert pending["status"] == "review" and api(change)["requires_owner"]
+        assert api(change)["diff"][0]["after"]["targets"] == [target]
+        assert not api("/api/deployments", key=smart)
+        api(change + "/apply", {}, key=smart, status=403)
+        assert state()["revision"] == rev
+        catalog.write_text("incorrect = true")
+        api(services, key=smart, status=503)
+        assert "第 1 行" in api(services, status=503)["error"]
+        propose(status=503)
+        catalog.write_text(
+            '[services.internal]\ndomains=["private.example"]\ntargets=["bad"]'
+        )
+        assert "internal" not in api(services, key=smart, status=503)["error"]
+        assert "internal" in api(services, status=503)["error"]
+        manifest = f'''[services.worker]
+domains=["AGENT.beta.example", "*.jobs.beta.example", "private.example"]
+targets=["{target}"]
+[services.hidden]
+domains=["beta.example", "notbeta.example"]
+targets=["127.0.0.1:1"]
+[services.shared]
+domains=["*.example"]
+targets=["127.0.0.1:2"]
+'''
+        catalog.write_text(manifest)
+        visible = api(services, key=editor)["services"]
+        assert set(visible) == {"worker", "shared"}
+        assert visible["worker"]["domains"] == [
+            "*.jobs.beta.example",
+            "agent.beta.example",
+        ]
+        assert visible["shared"]["domains"] == ["*.beta.example"]
+        assert len(api(services)["services"]) == 3
+        assert propose(dry_run=True, aliases=["other.beta.example"])["requires_owner"]
+        assert not propose(dry_run=True, aliases=["a.jobs.beta.example"])[
+            "requires_owner"
+        ]
+        assert propose(dry_run=True, targets=[target, "127.0.0.1:1"])["requires_owner"]
+        assert propose(dry_run=True, targets=["http://" + target])["requires_owner"]
+        draft = propose(editor)
+        assert draft["status"] == "draft" and draft["requires_owner"]
+        api("/api/changes/" + draft["id"] + "/apply", {}, key=editor, status=403)
+        api("/api/changes/" + draft["id"], method="DELETE", key=editor)
+        # Previously queued reviews never become self-approvable.
+        self.stop("control")
+        self.start("control")
+        self.wait()
+        api(change + "/apply", {}, key=smart, status=403)
+        assert api(change, method="DELETE", key=smart)["status"] == "cancelled"
+        draft = propose()
+        assert draft["status"] == "draft" and not draft["requires_owner"]
+        apply = "/api/changes/" + draft["id"] + "/apply"
+        catalog.write_text(manifest.replace(target, "127.0.0.1:3"))
+        api(apply, {}, key=smart, status=409)
+        assert state()["revision"] == rev
+        assert not propose(dry_run=True, targets=["127.0.0.1:3"])["requires_owner"]
+        catalog.write_text(manifest)
+        assert api(apply, {}, key=smart)["status"] == "applied"
+        routes = state()
+        rid = routes["routes"][-1]["id"]
+        catalog.unlink()
+        body = {"node": "beta", "revision": routes["revision"], "route_id": rid}
+        edit = api(
+            "/api/changes",
+            dict(body, patch={"timeout_secs": 99}, dry_run=True),
+            key=smart,
+        )
+        assert not edit["requires_owner"]
+        edit = api("/api/changes", dict(body, patch={"path": "/v2"}), key=smart)
+        assert edit["status"] == "review"
+        assert api("/api/changes/" + edit["id"] + "/apply", {})["status"] == "applied"
+        rollback = "/api/deployments/" + edit["id"] + "/rollback"
+        undo = {"revision": state()["revision"]}
+        assert "Owner 执行回滚" in api(rollback, undo, key=smart, status=409)["error"]
+        catalog.write_text(manifest)
+        assert api(rollback, undo, key=smart)["status"] == "applied"
+        assert state()["routes"][-1]["rule"]["path"] == "/"
+        # Deletion is allowed, but restoring an unauthorized target requires Owner.
+        other = dict(grant, upstream_policy="exact", targets=["http://" + target])
+        for key in (existing, api("/api/keys", other)["token"]):
+            remove = dict(body, revision=state()["revision"], delete=True)
+            change_id = api("/api/changes", remove, key=key)["id"]
+            api("/api/changes/" + change_id + "/apply", {}, key=key)
+            rollback = "/api/deployments/" + change_id + "/rollback"
+            undo = {"revision": state()["revision"]}
+            api(rollback, undo, key=key, status=403)
+            assert api(rollback, undo)["status"] == "applied"
+        assert any(e["action"] == "change.review" for e in api("/api/events"))
+        print(
+            "service scope · static review · approval · recheck & rollback · OK",
+            flush=True,
+        )
 
     def close(self):
         for n in list(self.procs):

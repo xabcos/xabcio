@@ -20,6 +20,7 @@ const fleet = (() => {
     applying: ['等待回执', 'pending'],
     cancelled: ['已取消', 'local'],
     draft: ['待审核', 'pending'],
+    review: ['待 Owner 审核', 'pending'],
     failed: ['发布失败', 'down'],
     conflict: ['版本冲突', 'down'],
   };
@@ -37,6 +38,8 @@ const fleet = (() => {
   const owner = () => user?.role === 'owner';
   const active = () => user?.mode === 'control';
   const canPublish = () => owner() || user?.role === 'operator';
+  const policies = { smart: '智能授权', exact: '指定上游', existing: '仅现有绑定' };
+  const draft = (c) => c.status === 'draft' || c.status === 'review';
   function btn(text, fn, style = 'outline') {
     const b = node('button', style, text);
     b.type = 'button';
@@ -222,7 +225,7 @@ const fleet = (() => {
         compact(c.author),
         date(c.updated_at),
         badge(...status(c.status)),
-        btn(c.status === 'draft' ? '审核' : '详情', async () => details(await request('changes/' + c.id))),
+        btn(draft(c) ? '审核' : '详情', async () => details(await request('changes/' + c.id))),
       ]),
       '暂无变更。提交路由或配置后，发布记录会显示在这里。',
     );
@@ -236,6 +239,10 @@ const fleet = (() => {
     const diff = $('diff'),
       tools = $('changeTools');
     diff.replaceChildren();
+    const review = c.status === 'review';
+    if (review) {
+      diff.append(node('p', '', '上游绑定超出可信服务范围，目前仅通过静态检查。请核对域名、路径和地址。Owner 批准后，节点将校验并发布。'));
+    }
     if (!c.diff.length) diff.append(node('p', '', '未检测到字段差异'));
     for (const r of c.diff) {
       const block = node('section'),
@@ -253,6 +260,10 @@ const fleet = (() => {
         continue;
       }
       block.append(node('h3', '', b.name || a.name || '网关'));
+      if (review && b.host) {
+        const hosts = [b.host, ...(b.aliases || [])].join(', ');
+        block.append(node('pre', '', [hosts + ' ' + b.path, ...b.targets].join('\n')));
+      }
       for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
         if (k === 'id' || JSON.stringify(a[k]) === JSON.stringify(b[k])) continue;
         block.append(node('small', '', k));
@@ -279,9 +290,10 @@ const fleet = (() => {
       refresh(true);
     };
     tools.replaceChildren(btn('关闭', close, 'plain'));
-    if (c.status === 'draft') {
+    if (draft(c)) {
       tools.append(btn('取消草稿', () => act('cancel')));
-      if (canPublish()) tools.append(btn('确认发布', () => act('apply'), 'primary'));
+      if (owner() || (!review && canPublish()))
+        tools.append(btn(review ? '批准并发布' : '确认发布', () => act('apply'), 'primary'));
     }
     if (c.status === 'applied' && canPublish()) tools.append(btn('回滚此发布', () => act('rollback')));
     $('details').showModal();
@@ -293,7 +305,7 @@ const fleet = (() => {
         const expired = k.expires_at && k.expires_at * 1000 <= Date.now();
         return [
           cell(k.name, compact(k.id)),
-          k.role,
+          cell(k.role, k.role !== 'viewer' && policies[k.upstream_policy]),
           cell(k.nodes.join(' · '), k.domains.join(', ')),
           k.revoked_at ? '已撤销' : expired ? '已过期' : k.expires_at ? date(k.expires_at) : '长期有效',
           k.revoked_at
@@ -312,10 +324,27 @@ const fleet = (() => {
       '还没有管理密钥。为你的第一个 Agent 创建独立身份。',
     );
   }
+  function restrictions() {
+    const { role, upstream_policy: policy, targets } = $('keyForm').elements;
+    const viewer = role.value === 'viewer';
+    const exact = !viewer && policy.value === 'exact';
+    $('upstreamOptions').hidden = viewer;
+    $('policyLabel').textContent = viewer ? '' : policies[policy.value];
+    $('exactTargets').hidden = !exact;
+    targets.required = exact;
+    $('upstreamHint').textContent = {
+      smart: role.value === 'editor' ? '可发现可信服务。所有变更由 Owner 审核发布。' :
+        '可发布可信服务。其他上游仅能提交草稿，由 Owner 审核发布。',
+      exact: '新增或更换绑定时，只能使用下方地址。',
+      existing: '可调整路由参数或删除路由，不能新增或更换绑定。',
+    }[policy.value];
+  }
   function create() {
     $('copyKey').textContent = '复制';
     const form = $('keyForm');
     form.reset();
+    $('restrictions').open = false;
+    restrictions();
     form.hidden = false;
     $('issued').hidden = true;
     $('grantError').textContent = '';
@@ -344,7 +373,11 @@ const fleet = (() => {
       nodes: data.getAll('nodes'),
       expires_at: days ? Math.floor(Date.now() / 1000) + days * 86400 : null,
     };
-    for (const f of ['domains', 'targets', 'ips']) grant[f] = split(data.get(f));
+    for (const f of ['domains', 'ips']) grant[f] = split(data.get(f));
+    if (grant.role !== 'viewer') {
+      grant.upstream_policy = data.get('upstream_policy');
+      if (grant.upstream_policy === 'exact') grant.targets = split(data.get('targets'));
+    }
     b.disabled = true;
     try {
       const res = await request('keys', grant);
@@ -364,6 +397,7 @@ const fleet = (() => {
       'key.revoked': '撤销密钥',
       'node.reload': '重载配置',
       'change.draft': '提交草稿',
+      'change.review': '提交上游审核',
       'change.cancelled': '取消草稿',
       'change.applying': '开始发布',
       'change.applied': '发布生效',
@@ -421,7 +455,7 @@ const fleet = (() => {
           .querySelectorAll('[data-fleet]')
           .forEach((a) => (a.hidden = a.dataset.fleet === 'owner' && !owner()));
         $('configLink').hidden = !owner();
-        $('new').hidden = user.role === 'viewer';
+        $('new').hidden = user.role === 'viewer' || user.upstream_policy === 'existing';
         $('routesLink').textContent = '路由';
         $('configLink').textContent = '配置';
         $('footer').textContent = '𝐗𝐀𝐁𝐂𝐈𝐎 · Control';
@@ -495,7 +529,7 @@ const fleet = (() => {
         return preview;
       }
       const d = await request('changes', p);
-      if (!canPublish()) {
+      if (!canPublish() || d.requires_owner) {
         note('草稿已提交，等待 Owner 审核');
         location.hash = 'deployments';
         return;
@@ -504,7 +538,31 @@ const fleet = (() => {
     }
     return request(scoped('state'));
   }
+  async function services(editable) {
+    const field = $('serviceField'), select = $('serviceSelect');
+    field.hidden = true;
+    const prompt = new Option('选择服务填入上游地址', '');
+    select.replaceChildren(prompt);
+    if (!editable || !user?.permissions?.includes('services.read')) return;
+    try {
+      const data = await request(scoped('services'));
+      if (!prompt.isConnected || data.node !== selected || !$('drawer').open) return;
+      for (const [name, service] of Object.entries(data.services)) {
+        select.add(new Option(name + ' · ' + service.domains.join(', '), service.targets.join('\n')));
+      }
+      field.hidden = select.length === 1;
+    } catch (err) {
+      if (prompt.isConnected && $('drawer').open) $('editError').textContent = err.message;
+    }
+  }
   function init() {
+    $('serviceSelect').onchange = (e) => {
+      if (e.target.value) $('editForm').elements.targets.value = e.target.value;
+      e.target.selectedIndex = 0;
+    };
+    const form = $('keyForm').elements;
+    form.role.onchange = form.upstream_policy.onchange = restrictions;
+    form.targets.oninvalid = () => ($('restrictions').open = true);
     $('diagnostics').ontoggle = () => {
       if (state) diagnostics(state.routes);
     };
@@ -542,7 +600,7 @@ const fleet = (() => {
     state = null;
     dirty = false;
     for (const id of ['raw', 'secret']) $(id).value = '';
-    for (const id of ['panel', 'diff', 'rows', 'peer', 'grants']) $(id).replaceChildren();
+    for (const id of ['panel', 'diff', 'rows', 'peer', 'grants', 'serviceSelect']) $(id).replaceChildren();
     document.querySelectorAll('[data-fleet]').forEach((a) => (a.hidden = true));
     $('peer').hidden = true;
   }
@@ -554,6 +612,10 @@ const fleet = (() => {
     ready,
     scoped,
     edit,
+    services,
+    get upstreamPolicy() {
+      return user?.upstream_policy;
+    },
     get active() {
       return active();
     },

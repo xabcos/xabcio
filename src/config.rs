@@ -96,6 +96,21 @@ fn valid_origin(s: &str) -> bool {
         })
 }
 
+// Syntax only. A proposal awaiting owner review must not trigger DNS.
+pub fn endpoint(raw: &str) -> Result<(Authority, u16), String> {
+    let addr = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    let invalid = || format!("上游地址「{raw}」无效，需要 主机:端口");
+    let a = addr.parse::<Authority>().map_err(|_| invalid())?;
+    let port = a.port_u16().filter(|p| *p != 0).ok_or_else(invalid)?;
+    if a.host().trim_matches(['[', ']']).is_empty() || addr.contains(['@', '*']) {
+        return Err(invalid());
+    }
+    Ok((a, port))
+}
+
 impl Config {
     pub fn parse(source: &str) -> Result<Self, String> {
         if source.len() > MAX_CONFIG {

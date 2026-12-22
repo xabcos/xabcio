@@ -5,6 +5,7 @@ use super::{
     changes::Proposal,
     denied, internal,
     link::Node,
+    services::Catalog,
     store::{EVENTS, HEADS, HISTORY, NODES},
 };
 use crate::wire::{Answer, Call, Command};
@@ -121,6 +122,7 @@ impl Hub {
             && !matches!(
                 suffix,
                 "metrics"
+                    | "services"
                     | "routes"
                     | "certificates"
                     | "stats"
@@ -144,6 +146,15 @@ impl Hub {
         match (c.method.as_str(), path.as_slice()) {
             ("GET", ["me"]) => Ok(k.me()),
             ("GET", ["nodes"]) => self.nodes(&k),
+            ("GET", ["services"]) => {
+                if !k.can_discover() {
+                    return Err(denied());
+                }
+                let n = self.selected(&k, &c)?;
+                let mut data = json!(Catalog::load(&n.id, &k).await?);
+                data["node"] = json!(n.id);
+                Ok(data)
+            }
             ("GET", ["state" | "stats" | "metrics" | "routes" | "certificates"]) => {
                 let n = self.selected(&k, &c)?;
                 let s = n.state()?;
@@ -195,7 +206,10 @@ impl Hub {
                             (k.owner() || k.node(n) && r["author"] == k.id)
                                 && node.is_none_or(|x| x == n)
                                 && (suffix == "changes"
-                                    || !matches!(r["status"].as_str(), Some("draft" | "cancelled")))
+                                    || !matches!(
+                                        r["status"].as_str(),
+                                        Some("draft" | "review" | "cancelled")
+                                    ))
                         })
                         .take(100)
                         .collect(),

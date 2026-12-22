@@ -38,6 +38,13 @@ const fs = require('node:fs');
       await page.screenshot({ path: process.env.SCREENSHOTS + '/' + id + '.png', animations: 'disabled' });
     }
   }
+  async function rollbackLatest() {
+    await go('deployments');
+    await page.getByRole('button', { name: '详情' }).first().click();
+    await page.getByRole('button', { name: '回滚此发布' }).click();
+    await page.click('#confirmOk');
+    await page.waitForSelector('#details', { state: 'hidden' });
+  }
   try {
     await openBrowser();
     await page.waitForSelector('#remember');
@@ -96,10 +103,70 @@ const fs = require('node:fs');
     await page.fill('#keyForm input[name=name]', 'Browser QA');
     await page.fill('#keyForm input[name=domains]', 'api.alpha.example');
     await page.check('#grants input[value=alpha]');
+    await page.selectOption('#keyForm [name=role]', 'operator');
+    assert.equal(await page.textContent('#policyLabel'), '智能授权');
+    assert(!(await page.isVisible('#exactTargets')));
+    await shot('key-smart');
+    await page.click('#restrictions summary');
+    const policy = '#keyForm [name=upstream_policy]';
+    await page.selectOption(policy, 'exact');
+    assert(await page.isVisible('#exactTargets'));
+    await page.fill('#exactTargets input', '127.0.0.1:1');
+    await page.selectOption(policy, 'existing');
+    assert(!(await page.isVisible('#exactTargets')));
+    await page.selectOption(policy, 'smart');
     await page.click('#keyForm .primary');
     await page.waitForSelector('#secret');
-    assert((await page.inputValue('#secret')).startsWith('xio_'));
+    const operator = await page.inputValue('#secret');
+    assert(operator.startsWith('xio_'));
     await page.click('#issued .primary');
+    await page.locator('#panel').getByText('智能授权').waitFor();
+    await page.click('#logout');
+    await page.waitForSelector('#remember');
+    await page.uncheck('#remember');
+    await page.fill('#token', operator);
+    await page.click('#access button');
+    await page.waitForSelector('#logout');
+    await go('routes');
+    async function submitRoute(prefix) {
+      await page.click('#new');
+      await page.selectOption('#serviceSelect', { index: 1 });
+      const targets = '#editForm [name=targets]';
+      const target = await page.inputValue(targets);
+      assert.match(target, /^127\.0\.0\.1:\d+$/);
+      await page.fill('#editForm [name=name]', 'Browser draft');
+      await page.fill('#editForm [name=host]', 'api.alpha.example');
+      await page.fill('#editForm [name=path]', '/test');
+      if (prefix) await page.fill(targets, prefix + target);
+      await page.click('#save');
+      await page.waitForSelector('#drawer', { state: 'hidden' });
+    }
+    await submitRoute();
+    await page.locator('#rows').getByText('Browser draft').waitFor();
+    await rollbackLatest();
+    await go('routes');
+    await page.locator('#rows').getByText('Browser draft').waitFor({ state: 'hidden' });
+    await submitRoute('http://');
+    await page.locator('#panel').getByText('待 Owner 审核').waitFor();
+    await page.getByRole('button', { name: '审核' }).click();
+    await page.locator('#diff').getByText(/仅通过静态检查/).waitFor();
+    assert(!(await page.isVisible('#changeTools .primary')));
+    await page.click('#changeTools .plain');
+    await page.click('#logout');
+    await page.waitForSelector('#remember');
+    await page.check('#remember');
+    await page.fill('#token', token);
+    await page.click('#access button');
+    await page.getByRole('button', { name: '审核' }).click();
+    await page.getByRole('button', { name: '批准并发布' }).waitFor();
+    assert((await page.textContent('#diff')).includes('api.alpha.example /test'));
+    await shot('owner-review');
+    await page.getByRole('button', { name: '批准并发布' }).click();
+    await page.waitForSelector('#details', { state: 'hidden' });
+    await go('routes');
+    await page.locator('#rows').getByText('Browser draft').waitFor();
+    await rollbackLatest();
+    await go('keys');
     await page.getByRole('button', { name: '撤销' }).click();
     await page.click('#confirmOk');
     await page.locator('#panel').getByText('已撤销').waitFor();
@@ -114,11 +181,7 @@ const fs = require('node:fs');
     await page.fill('[name=timeout_secs]', '65');
     await page.click('#save');
     await page.waitForSelector('#drawer', { state: 'hidden' });
-    await go('deployments');
-    await page.getByRole('button', { name: '详情' }).first().click();
-    await page.getByRole('button', { name: '回滚此发布' }).click();
-    await page.click('#confirmOk');
-    await page.waitForSelector('#details', { state: 'hidden' });
+    await rollbackLatest();
     await go('config');
     assert(await page.isVisible('#logout'));
     const original = await page.inputValue('#raw');
@@ -179,9 +242,36 @@ const fs = require('node:fs');
     await page.click('#access button');
     await page.waitForSelector('#logout');
     assert(!(await cookie()));
+    const existing = await page.evaluate(async () => {
+      const grant = {
+        name: 'Existing QA',
+        role: 'operator',
+        nodes: ['alpha', 'beta'],
+        domains: ['api.alpha.example'],
+        upstream_policy: 'existing',
+      };
+      return (await request('keys', grant)).token;
+    });
     await page.reload();
     await page.waitForSelector('#remember');
     console.log('browser · reload, Chromium restart, logout, rejected old session, opt-out · OK');
+    await page.uncheck('#remember');
+    await page.fill('#token', existing);
+    await page.click('#access button');
+    await page.waitForSelector('#logout');
+    await go('routes');
+    await page.locator('#rows .row').first().click();
+    assert(!(await page.isVisible('#new')));
+    for (const field of ['host', 'aliases', 'path', 'targets']) {
+      assert(await page.locator('#editForm [name=' + field + ']').evaluate((el) => el.readOnly));
+    }
+    await page.fill('#editForm [name=timeout_secs]', '92');
+    await page.click('#save');
+    await page.waitForSelector('#drawer', { state: 'hidden' });
+    await rollbackLatest();
+    await go('routes');
+    await page.selectOption('#peer', 'beta');
+    await page.locator('#empty').getByText('当前授权范围内没有路由').waitFor();
     assert.deepEqual(problems, []);
     console.log('browser · desktop/mobile, key lifecycle, edit, rollback, nodes, access log diff · OK');
   } catch (e) {

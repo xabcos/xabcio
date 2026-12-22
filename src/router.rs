@@ -2,7 +2,6 @@ use crate::config::{Config, Gateway, Rule};
 use crate::{policy::Compiled, tls};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use http::uri::Authority;
 use pingora::{prelude::HttpPeer, server::ShutdownWatch, services::background::BackgroundService};
 use std::path::Path;
 use std::{
@@ -99,19 +98,10 @@ impl Target {
         resolved: &mut HashMap<String, Vec<SocketAddr>>,
     ) -> Result<Vec<Self>, String> {
         let tls = raw.starts_with("https://");
-        let endpoint = raw
-            .strip_prefix("https://")
-            .or_else(|| raw.strip_prefix("http://"))
-            .unwrap_or(raw);
-        let invalid = || format!("上游地址「{raw}」无效，需要 主机:端口");
-        let a = endpoint.parse::<Authority>().map_err(|_| invalid())?;
+        let (a, port) = crate::config::endpoint(raw)?;
         let host = a.host().trim_matches(['[', ']']);
-        let port = a.port_u16().filter(|p| *p != 0).ok_or_else(invalid)?;
-        if host.is_empty() || endpoint.contains('@') || host.contains('*') {
-            return Err(invalid());
-        }
         // Share answers within one snapshot, never across publications.
-        let addrs = match resolved.entry(endpoint.to_owned()) {
+        let addrs = match resolved.entry(a.as_str().to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(
                 (host, port)

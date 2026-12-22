@@ -3,6 +3,7 @@ use super::{
     auth::{Key, Role},
     bad, denied, internal,
     link::Node,
+    services::needs_review,
     store::{self, CHANGES, PENDING},
 };
 use crate::{
@@ -137,25 +138,15 @@ impl Proposal {
                 .route_id
                 .unwrap_or_else(|| format!("r_{}", store::random::<12>()));
             check_scope(key, &next)?;
-            if !key.owner() {
-                // Only explicit upstream addresses may be introduced. Changing the set
-                // of hostnames or match paths also counts as a new binding.
-                let same = existing.is_some_and(|r| {
-                    r.targets == next.targets
-                        && r.host == next.host
-                        && r.aliases == next.aliases
-                        && r.path == next.path
-                });
-                if !same && !next.targets.iter().all(|s| key.grant.targets.contains(s)) {
-                    return Err(denied());
-                }
-            }
             Some(next)
         };
         Edit { index, rule }.apply(old).map_err(|e| bad(&e))
     }
 }
 impl Release {
+    fn draft(&self) -> bool {
+        matches!(self.status.as_str(), "draft" | "review")
+    }
     pub fn matches(&self, s: &Value) -> bool {
         self.status == "applied" && s["source"] == self.after
     }
@@ -177,9 +168,14 @@ impl Release {
         v
     }
     pub fn view(&self) -> Value {
-        json!({"id":self.id,"node":self.node,"author":self.author,"operator":self.operator,
+        let mut view = json!({"id":self.id,"node":self.node,"author":self.author,"operator":self.operator,
             "created_at":self.created_at,"updated_at":self.updated_at,"revision":self.revision,"status":self.status,
-            "rollback_of":self.rollback_of,"reason":self.reason})
+            "rollback_of":self.rollback_of,"reason":self.reason});
+        if self.status == "review" {
+            view["requires_owner"] = json!(true);
+            view["validation"] = json!("static");
+        }
+        view
     }
     fn mark(&mut self, hub: &Hub, status: &str) -> ApiResult<()> {
         self.status = status.into();
@@ -299,11 +295,14 @@ impl Hub {
         if !current.gateway.can_reload(&next.gateway) {
             return Err(bad("热更新只允许修改路由和 gateway.access_log"));
         }
-        n.rpc(Command::Validate {
-            revision: revision.clone(),
-            source: after.clone(),
-        })
-        .await?;
+        let review = needs_review(key, &n.id, &current, &next).await?;
+        if !review {
+            n.rpc(Command::Validate {
+                revision: revision.clone(),
+                source: after.clone(),
+            })
+            .await?;
+        }
         if !dry && after == before {
             return Err(bad("配置没有变化"));
         }
@@ -322,10 +321,14 @@ impl Hub {
             reason: None,
         };
         if !dry {
-            r.mark(self, "draft")?;
+            // A distinct state also prevents older Controls from applying an
+            // unvalidated proposal as an ordinary draft after a downgrade.
+            r.mark(self, if review { "review" } else { "draft" })?;
         }
         let mut view = r.detail(key);
         view["count"] = json!(next.routes.len());
+        view["validation"] = json!(if review { "static" } else { "node" });
+        view["requires_owner"] = json!(review || key.grant.role == Role::Editor);
         if dry {
             view["id"] = Value::Null;
         }
@@ -362,11 +365,6 @@ impl Hub {
                 return Err(conflict());
             }
             let revision = state["revision"].as_str().ok_or_else(conflict)?.to_string();
-            n.rpc(Command::Validate {
-                revision: revision.clone(),
-                source: r.before.clone(),
-            })
-            .await?;
             r = Release {
                 id: store::id(),
                 node: n.id.clone(),
@@ -382,9 +380,24 @@ impl Hub {
                 reason: None,
             };
         }
-        if r.status != "draft" || state["revision"] != r.revision || source(&state)? != r.before {
+        if !r.draft() || state["revision"] != r.revision || source(&state)? != r.before {
             return Err(conflict());
         }
+        if !key.owner() {
+            if r.status == "review" {
+                return Err(Answer::error(403, "新上游需要 Owner 审核并发布"));
+            }
+            if needs_review(key, &n.id, &parse(&r.before)?, &parse(&r.after)?).await? {
+                let reason = if rollback {
+                    "原上游不在当前可信清单中，请由 Owner 执行回滚"
+                } else {
+                    "上游不在当前可信清单中，请重新预览并由 Owner 审核"
+                };
+                return Err(Answer::error(409, reason));
+            }
+        }
+        // Publish already validates on the node before writing. For a review
+        // this is the first time the node may resolve the proposed endpoints.
         // Recheck expiry/revocation after async validation and before the commit.
         if self.authenticate(c)?.id != key.id {
             return Err(denied());
@@ -418,7 +431,7 @@ impl Hub {
         let n = self.node(k, &first.node)?;
         let _guard = n.update.try_lock().map_err(|_| conflict())?;
         let mut r = self.release(k, id)?;
-        if r.status != "draft" {
+        if !r.draft() {
             return Err(conflict());
         }
         r.operator = Some(k.id.clone());

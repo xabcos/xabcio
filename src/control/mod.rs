@@ -3,6 +3,7 @@ mod auth;
 mod changes;
 mod link;
 mod metrics;
+mod services;
 mod store;
 
 use crate::wire::{self, Answer, Call, Result};

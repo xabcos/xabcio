@@ -31,5 +31,6 @@ __pycache__/
 /node.toml
 /data/
 /pki/
+/services/
 *.redb
 *.sock

@@ -187,7 +187,9 @@ function drawTable() {
   $('empty').hidden = !!rows.length;
   $('empty').textContent = state.routes.length
     ? '没有匹配的路由'
-    : '还没有路由，点击「新建路由」连接第一个上游。';
+    : $('new').hidden
+      ? '当前授权范围内没有路由'
+      : '还没有路由，点击「新建路由」连接第一个上游。';
 }
 function chart(total, reset) {
   const now = performance.now() / 1000;
@@ -361,9 +363,12 @@ function openRoute(i) {
   const readOnly = fleet.readOnly || (fleet.active && !fleet.owner && local);
   $('remove').hidden = !r || readOnly;
   $('save').hidden = readOnly;
-  $('save').textContent = fleet.editor ? '提交草稿' : '保存并生效';
+  $('save').textContent = fleet.editor ? '提交草稿' : fleet.upstreamPolicy === 'smart' ? '提交变更' : '保存并生效';
   $('jump').hidden = fleet.active && !fleet.owner;
   for (const item of form.querySelectorAll('[name]')) item.disabled = readOnly;
+  for (const field of ['host', 'aliases', 'path', 'targets']) {
+    form.elements.namedItem(field).readOnly = fleet.upstreamPolicy === 'existing';
+  }
   $('editError').textContent = '';
   $('nodeDetail').replaceChildren(
     ...(r?.targets || []).map((t) => {
@@ -373,6 +378,7 @@ function openRoute(i) {
     }),
   );
   $('drawer').showModal();
+  fleet.services(!local && !readOnly);
   if (!policy) form.elements.namedItem('name').focus();
 }
 async function update(path, body = {}, inDrawer = false) {

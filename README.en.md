@@ -37,6 +37,7 @@ Local processes can reach the standalone admin API without credentials by defaul
 - `xabcio run` reads a local TOML file. Publishing a valid route change swaps the active configuration while in-flight requests keep their existing routes.
 - `xabcio node` forwards requests from its local snapshot. It supports downstream HTTP/2, TLS, SSE and WebSockets. A node continues forwarding if its connection to Control drops.
 - `xabcio control` manages identities, change previews, publication, rollback and audit history in an embedded redb database. Nodes initiate the connection over mutual TLS.
+- [Scoped agent keys](docs/control.md#上游授权) can discover trusted services by node and domain. Operators can publish trusted bindings and submit other addresses for owner review. See the [agent guide](web/llms.txt).
 
 Read the [routing reference](docs/routing.md), [deployment guide](deploy/README.md), [multi-node guide](docs/control.md) and [benchmark notes](docs/performance.md) in Chinese.
 

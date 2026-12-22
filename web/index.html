@@ -214,6 +214,7 @@
           <label
             >域名别名<input name="aliases" autocomplete="off" placeholder="可选，多个域名用空格分隔"
           /></label>
+          <label id="serviceField" hidden>可信服务<select id="serviceSelect"></select></label>
           <label id="targetField"
             >上游地址<textarea
               name="targets"
@@ -293,12 +294,22 @@
               >空格分隔，单独使用 * 表示全部业务域名</small
             ></label
           >
-          <label
-            >允许绑定的上游<input name="targets" placeholder="127.0.0.1:5443" /><small
-              >仅允许精确匹配。留空时无法绑定新的上游。</small
-            ></label
-          >
-          <label>来源 IP 范围<input name="ips" placeholder="可选，CIDR 用空格分隔" /></label>
+          <details id="restrictions">
+            <summary>高级限制<span id="policyLabel"></span></summary>
+            <label id="upstreamOptions"
+              >上游授权<select name="upstream_policy">
+                <option value="smart">智能授权</option>
+                <option value="exact">指定上游</option>
+                <option value="existing">仅现有绑定</option>
+              </select>
+              <small id="upstreamHint"></small>
+            </label>
+            <label id="exactTargets" hidden
+              >指定上游<input name="targets" placeholder="127.0.0.1:5443" />
+              <small>按完整地址匹配，多个地址用空格分隔。</small>
+            </label>
+            <label>来源 IP 范围<input name="ips" placeholder="可选，CIDR 用空格分隔" /></label>
+          </details>
           <div class="error" id="grantError" role="alert"></div>
         </div>
         <div class="tools"><button class="primary">创建密钥</button></div>

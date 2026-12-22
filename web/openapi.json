@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "XABCIO",
-    "version": "0.2.7"
+    "version": "0.3.0"
   },
   "security": [
     {
@@ -20,7 +20,44 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "type": "object",
+                  "properties": {
+                    "role": {
+                      "enum": [
+                        "viewer",
+                        "editor",
+                        "operator",
+                        "owner"
+                      ]
+                    },
+                    "permissions": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "nodes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "domains": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "targets": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "upstream_policy": {
+                      "$ref": "#/components/schemas/UpstreamPolicy"
+                    }
+                  }
                 }
               }
             }
@@ -58,6 +95,77 @@
           },
           "default": {
             "description": "401 credentials, 403 scope, 409 conflict, 422 invalid config, 503 offline or unconfirmed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/services": {
+      "get": {
+        "operationId": "services",
+        "summary": "Trusted services visible for this node and domain scope. Requires services.read. A missing catalog returns an empty map.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "node",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "node",
+                    "services"
+                  ],
+                  "properties": {
+                    "node": {
+                      "type": "string"
+                    },
+                    "services": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "object",
+                        "required": [
+                          "domains",
+                          "targets"
+                        ],
+                        "properties": {
+                          "domains": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "targets": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "401 credentials, 403 scope, 503 catalog unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -416,7 +524,7 @@
     "/api/changes/{id}/apply": {
       "post": {
         "operationId": "apply",
-        "summary": "Publish the approved revision. Repeating an applied ID returns the prior result.",
+        "summary": "Publish the approved revision. Only the owner can publish a review. Binding grants are rechecked. Repeating an applied ID returns the prior result.",
         "parameters": [
           {
             "in": "path",
@@ -925,6 +1033,10 @@
         "required": ["revision"],
         "additionalProperties": false
       },
+      "UpstreamPolicy": {
+        "enum": ["smart", "exact", "existing"],
+        "description": "Smart editors and operators can discover trusted services and submit unlisted bindings for owner review. Exact requires non-empty targets. Existing forbids new bindings. Omission at creation preserves legacy behavior, exact with targets and existing otherwise."
+      },
       "Grant": {
         "type": "object",
         "properties": {
@@ -946,7 +1058,11 @@
               "type": "string"
             }
           },
+          "upstream_policy": {
+            "$ref": "#/components/schemas/UpstreamPolicy"
+          },
           "targets": {
+            "description": "Complete endpoint strings. Omit for smart and existing.",
             "type": "array",
             "items": {
               "type": "string"
@@ -1016,10 +1132,18 @@
             "type": "string"
           },
           "status": {
-            "enum": ["preview", "draft", "applying", "applied", "cancelled", "conflict", "failed"]
+            "enum": ["preview", "draft", "review", "applying", "applied", "cancelled", "conflict", "failed"]
           },
           "revision": {
             "type": "string"
+          },
+          "validation": {
+            "enum": ["static", "node"],
+            "description": "Returned on proposal. Static means Control checked the configuration without sending proposed targets to the node."
+          },
+          "requires_owner": {
+            "type": "boolean",
+            "description": "Returned on proposal. Stop and request owner approval if true or if status is review."
           },
           "diff": {
             "type": "array",

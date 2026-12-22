@@ -1,0 +1,5 @@
+# Place this file on Control as services/<node-id>.toml next to control.toml.
+# Only trusted maintainers or deployment automation should be able to write it.
+[services.api]
+domains = ["api.example.com", "*.team.example.com"]
+targets = ["127.0.0.1:5443", "127.0.0.1:5444"]

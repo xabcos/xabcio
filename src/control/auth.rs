@@ -3,7 +3,7 @@ use super::{
     store::{self, KEYS},
 };
 use crate::{
-    config::valid_host,
+    config::{endpoint, valid_host},
     wire::{Answer, Call, digest, now},
 };
 use ipnet::IpNet;
@@ -18,6 +18,29 @@ pub enum Role {
     Editor,
     Operator,
     Owner,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Upstreams {
+    Existing,
+    Exact,
+    Smart,
+}
+
+pub fn valid_domain(d: &str) -> bool {
+    let host = d.strip_prefix("*.").unwrap_or(d);
+    d == "*" || host != "*" && valid_host(host)
+}
+
+// Both arguments are lowercase. A wildcard excludes its apex.
+pub fn covers(scope: &str, host: &str) -> bool {
+    scope == "*"
+        || scope == host
+        || scope.strip_prefix("*.").is_some_and(|suffix| {
+            host.strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+        })
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -38,6 +61,9 @@ pub struct Key {
     pub id: String,
     digest: String,
     pub grant: Grant,
+    // Keep legacy grants readable and never widen an old key by default.
+    #[serde(default)]
+    smart: bool,
     created_at: u64,
     revoked_at: Option<u64>,
 }
@@ -45,6 +71,18 @@ fn constant_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && openssl::memcmp::eq(a.as_bytes(), b.as_bytes())
 }
 impl Key {
+    pub fn upstreams(&self) -> Upstreams {
+        if self.smart {
+            Upstreams::Smart
+        } else if self.grant.targets.is_empty() {
+            Upstreams::Existing
+        } else {
+            Upstreams::Exact
+        }
+    }
+    pub fn can_discover(&self) -> bool {
+        self.owner() || self.smart && self.grant.role >= Role::Editor
+    }
     pub fn owner(&self) -> bool {
         self.grant.role == Role::Owner
     }
@@ -59,17 +97,13 @@ impl Key {
             return false;
         }
         let h = host.to_ascii_lowercase();
-        self.grant.domains.iter().any(|d| {
-            d == "*"
-                || *d == h
-                || d.strip_prefix("*.").is_some_and(|suffix| {
-                    h.strip_suffix(suffix)
-                        .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
-                })
-        })
+        self.grant.domains.iter().any(|d| covers(d, &h))
     }
     pub fn public(&self) -> Value {
         let mut info = json!(self.grant);
+        if !self.owner() {
+            info["upstream_policy"] = json!(self.upstreams());
+        }
         info["id"] = json!(self.id);
         info["created_at"] = json!(self.created_at);
         info["revoked_at"] = json!(self.revoked_at);
@@ -86,6 +120,9 @@ impl Key {
         ];
         if self.grant.role >= Role::Editor {
             permissions.push("changes.create")
+        }
+        if self.can_discover() {
+            permissions.push("services.read");
         }
         if self.grant.role >= Role::Operator {
             permissions.extend(["changes.apply", "deployments.rollback"])
@@ -121,6 +158,7 @@ impl Hub {
         let key = if id == "owner" {
             Key {
                 id,
+                smart: false,
                 digest: digest(&self.owner),
                 grant: Grant {
                     name: "Owner".into(),
@@ -200,8 +238,29 @@ impl Hub {
                     .collect::<Vec<_>>()
             )),
             ("POST", None) => {
-                let mut grant: Grant = serde_json::from_value(c.body.clone())
+                let mut body = c.body.clone();
+                let upstream_policy = body
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove("upstream_policy"))
+                    .map(serde_json::from_value::<Upstreams>)
+                    .transpose()
+                    .map_err(|_| bad("无效的上游授权策略"))?;
+                let mut grant: Grant = serde_json::from_value(body)
                     .map_err(|_| bad("请提供名称、角色、节点和域名范围"))?;
+                let smart = upstream_policy == Some(Upstreams::Smart);
+                let valid = match upstream_policy {
+                    Some(Upstreams::Smart) => {
+                        grant.role != Role::Viewer && grant.targets.is_empty()
+                    }
+                    Some(Upstreams::Existing) => grant.targets.is_empty(),
+                    Some(Upstreams::Exact) => !grant.targets.is_empty(),
+                    None => true, // Legacy clients infer the policy from targets.
+                };
+                if !valid || grant.targets.iter().any(|t| endpoint(t).is_err()) {
+                    return Err(bad(
+                        "仅指定上游策略需要填写完整地址，智能授权适用于 Editor 和 Operator",
+                    ));
+                }
                 for d in &mut grant.domains {
                     d.make_ascii_lowercase();
                 }
@@ -212,14 +271,7 @@ impl Hub {
                     || grant.nodes.is_empty()
                     || !grant.nodes.iter().all(|n| self.nodes.contains_key(n))
                     || grant.domains.is_empty()
-                    || grant.domains.iter().any(|d| {
-                        let suffix = d.strip_prefix("*.").unwrap_or(d);
-                        d != "*" && (!valid_host(suffix) || suffix == "*")
-                    })
-                    || grant
-                        .targets
-                        .iter()
-                        .any(|t| t.is_empty() || t.contains('*'))
+                    || !grant.domains.iter().all(|d| valid_domain(d))
                     || grant.expires_at.is_some_and(|t| t <= now())
                 {
                     return Err(bad("授权范围、角色或有效期不合法"));
@@ -228,6 +280,7 @@ impl Hub {
                 let token = format!("xio_{id}_{}", store::random::<32>());
                 let key = Key {
                     id,
+                    smart,
                     digest: digest(&token),
                     grant,
                     created_at: now(),
@@ -260,9 +313,23 @@ impl Hub {
 mod tests {
     use super::*;
     #[test]
+    fn legacy_keys_keep_their_binding_scope() {
+        let mut record = json!({
+            "id":"legacy", "digest":"test", "created_at":0,
+            "grant":{"name":"agent","role":"operator","nodes":["east"],"domains":["*.example.org"]}
+        });
+        let existing: Key = serde_json::from_value(record.clone()).unwrap();
+        assert!(existing.upstreams() == Upstreams::Existing && !existing.can_discover());
+        record["grant"]["targets"] = json!(["127.0.0.1:5443"]);
+        let exact: Key = serde_json::from_value(record).unwrap();
+        assert!(exact.upstreams() == Upstreams::Exact && !exact.can_discover());
+    }
+
+    #[test]
     fn domain_boundaries() {
         let k = Key {
             id: "test".into(),
+            smart: false,
             digest: String::new(),
             grant: Grant {
                 domains: vec!["*.example.org".into()],
