@@ -567,7 +567,8 @@ const fleet = (() => {
       if (state) diagnostics(state.routes);
     };
     $('peer').onchange = () => {
-      if (!pick($('peer').value)) return;
+      const id = $('peer').value;
+      if (id === selected || !pick(id)) return;
       if (!pages[page]) {
         $('routes').hidden = true;
         $('config').hidden = true;

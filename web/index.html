@@ -113,15 +113,15 @@
           <p class="subtitle">流式连接包含当前的 SSE 和 101 升级连接。响应按路由累计。无状态码的请求需结合日志排查。</p>
         </details>
         <div class="toolbar">
-          <h2>路由列表 <span class="count" id="count"></span></h2>
+          <h2>站点路由 <span class="count" id="count"></span></h2>
           <div class="tools">
             <label class="search"
               ><i data-icon="search"></i
               ><input
                 id="search"
                 type="search"
-                aria-label="搜索路由"
-                placeholder="搜索名称、域名或地址"
+                aria-label="搜索域名、别名、路径、规则名称或上游地址"
+                placeholder="搜索站点或规则"
               /><kbd>/</kbd></label
             >
             <select id="filter" aria-label="按状态筛选">
@@ -137,10 +137,10 @@
             </button>
           </div>
         </div>
-        <section class="table" aria-label="路由列表">
+        <section class="table" aria-label="站点路由">
           <div class="row th">
-            <span>名称</span><span>域名与路径</span><span>上游 / 响应</span><span class="num">请求数</span
-            ><span>状态</span><span></span>
+            <span>站点与规则</span><span>路径匹配</span><span>上游 / 响应</span><span class="num">请求数</span
+            ><span>状态</span>
           </div>
           <div id="rows"></div>
           <div id="empty" hidden></div>
@@ -202,15 +202,13 @@
           <button type="button" class="icon" id="close" aria-label="关闭"><i data-icon="close"></i></button>
         </div>
         <div class="fields">
-          <label
-            >路由名称<input name="name" required autocomplete="off" maxlength="100" placeholder="模型 API"
-          /></label>
           <div class="pair">
             <label
               >匹配域名<input name="host" required placeholder="api.example.com" autocomplete="off"
             /></label>
-            <label>路径前缀<input name="path" required placeholder="/" autocomplete="off" /></label>
+            <label><span id="pathLabel">路径前缀</span><input name="path" required placeholder="/api" autocomplete="off" /></label>
           </div>
+          <label>规则名称<input name="name" autocomplete="off" maxlength="128" placeholder="留空自动生成" /></label>
           <label
             >域名别名<input name="aliases" autocomplete="off" placeholder="可选，多个域名用空格分隔"
           /></label>

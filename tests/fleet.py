@@ -255,18 +255,22 @@ policy.status=204
                 '[services.web]\ndomains=["api.alpha.example"]\n'
                 f'targets=["127.0.0.1:{self.up.server_port}"]\n'
             )
-            subprocess.run(
-                [
-                    "node",
-                    os.environ["BROWSER_TEST"],
-                    str(self.tls),
-                    str(self.root / "profile"),
-                ],
-                input=TOKEN,
-                text=True,
-                check=True,
-                timeout=75,
-            )
+            # Keep a loopback port reserved without listening for the health checks.
+            with socket.socket() as offline:
+                offline.bind(("127.0.0.1", 0))
+                subprocess.run(
+                    [
+                        "node",
+                        os.environ["BROWSER_TEST"],
+                        str(self.tls),
+                        str(self.root / "profile"),
+                        str(offline.getsockname()[1]),
+                    ],
+                    input=TOKEN,
+                    text=True,
+                    check=True,
+                    timeout=75,
+                )
         if os.environ.get("CHECK_DOCS"):
             guide = api("/llms.txt", key="").decode()
             assert "XABCIO" in guide and "/api/services" in guide and "requires_owner" in guide

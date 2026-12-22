@@ -33,9 +33,9 @@ const fs = require('node:fs');
       .waitFor();
     await fit();
   }
-  async function shot(id) {
+  async function shot(id, area = page) {
     if (process.env.SCREENSHOTS) {
-      await page.screenshot({ path: process.env.SCREENSHOTS + '/' + id + '.png', animations: 'disabled' });
+      await area.screenshot({ path: process.env.SCREENSHOTS + '/' + id + '.png', animations: 'disabled' });
     }
   }
   async function rollbackLatest() {
@@ -44,6 +44,79 @@ const fs = require('node:fs');
     await page.getByRole('button', { name: '回滚此发布' }).click();
     await page.click('#confirmOk');
     await page.waitForSelector('#details', { state: 'hidden' });
+  }
+  async function siteRules(original) {
+    const extra = [
+      ['版本接口', '/v1'],
+      ['消息推送', '/v1', 'policy.pattern="^/v1/events"'],
+      ['文件下载', '/v1', 'policy.pattern="^/v1/files"'],
+      ['历史记录', '/v1/history', 'aliases=["history.example"]'],
+      ['健康检查', '/ok', 'policy.exact=true'],
+    ];
+    const source = extra.map(([name, path, policy = '']) =>
+      `\n[[routes]]\nname="${name}"\nhost="API.alpha.example"\npath="${path}"\npolicy.status=204\n${policy}\n`
+    ).join('');
+    const offline = ['api.alpha.example', 'outside.test'].map((host) =>
+      `\n[[routes]]\nname="离线 · ${host}"\nhost="${host}"\npath="/broken"\ntargets=["127.0.0.1:${process.argv[4]}"]\n`
+    ).join('');
+    await page.fill('#raw', original + source + offline);
+    await page.click('#publish');
+    await page.locator('#draftState').getByText(/已同步/).waitFor();
+    await go('routes');
+    const toggle = page.locator('#rows [aria-expanded]').filter({ hasText: 'api.alpha.example' });
+    const rules = page.locator('.siteRules .row:visible');
+    await toggle.waitFor();
+    assert.equal(await page.textContent('#count'), '2 个站点 · 9 条规则');
+    assert.equal(await page.locator('#rows .siteLine').count(), 2);
+    assert.equal(await rules.count(), 0);
+    await toggle.press('Enter');
+    assert.deepEqual(await rules.locator('.name > span').evaluateAll((els) =>
+      els.map((el) => el.firstChild.textContent)),
+      ['健康检查', '历史记录', '离线 · api.alpha.example', '消息推送', '文件下载', '版本接口', 'alpha API']);
+    const total = (await rules.locator('.num span').allTextContents()).reduce((s, n) => s + Number(n), 0);
+    assert.equal(await toggle.locator('.num span').textContent(), String(total));
+    await page.waitForResponse((res) => res.url().includes('/api/stats?node=alpha'));
+    assert(await toggle.evaluate((el) => el === document.activeElement));
+    assert.equal(await rules.count(), 7);
+    await page.selectOption('#peer', 'alpha');
+    assert(await toggle.isVisible());
+    assert.equal(await rules.count(), 7);
+    await toggle.locator('.badge.mixed').waitFor();
+    await page.locator('.siteLine [aria-expanded] .badge.down').waitFor();
+    await page.waitForSelector('#toast', { state: 'hidden' });
+    await toggle.blur();
+    const table = page.getByRole('region', { name: '站点路由' });
+    await shot('sites', table);
+    await page.setViewportSize({ width: 375, height: 812 });
+    await fit();
+    await shot('sites-mobile', table);
+    await page.setViewportSize({ width: 1360, height: 850 });
+    await toggle.click();
+    await page.fill('#search', 'HISTORY.EXAMPLE');
+    assert.equal(await rules.count(), 1);
+    await rules.first().click();
+    assert.equal(await page.inputValue('#editForm [name=name]'), '历史记录');
+    await page.click('#cancel');
+    await page.fill('#search', '');
+    assert.equal(await rules.count(), 0);
+    await page.selectOption('#filter', 'local');
+    assert.equal(await rules.count(), 6);
+    await page.selectOption('#filter', 'down');
+    assert.equal(await rules.count(), 2);
+    await page.selectOption('#filter', 'mixed');
+    assert.equal(await rules.count(), 1);
+    assert.match(await rules.first().textContent(), /离线 · api.alpha.example/);
+    await toggle.click();
+    await page.evaluate(async () => sync(await request('state?node=alpha')));
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    await page.selectOption('#filter', '');
+    await page.getByRole('button', { name: '为 api.alpha.example 新增规则', exact: true }).click();
+    assert.equal(await page.inputValue('#editForm [name=host]'), 'api.alpha.example');
+    assert.equal(await page.inputValue('#editForm [name=aliases]'), '');
+    await page.click('#cancel');
+    await rollbackLatest();
+    await go('config');
+    await page.waitForFunction((src) => document.getElementById('raw').value === src, original);
   }
   try {
     await openBrowser();
@@ -129,23 +202,28 @@ const fs = require('node:fs');
     await page.waitForSelector('#logout');
     await go('routes');
     async function submitRoute(prefix) {
-      await page.click('#new');
+      await page.click(prefix ? '#new' : '.addRule');
       await page.selectOption('#serviceSelect', { index: 1 });
       const targets = '#editForm [name=targets]';
       const target = await page.inputValue(targets);
       assert.match(target, /^127\.0\.0\.1:\d+$/);
-      await page.fill('#editForm [name=name]', 'Browser draft');
-      await page.fill('#editForm [name=host]', 'api.alpha.example');
+      if (prefix) {
+        await page.fill('#editForm [name=name]', 'Browser draft');
+        await page.fill('#editForm [name=host]', 'api.alpha.example');
+      } else {
+        assert.equal(await page.inputValue('#editForm [name=host]'), 'api.alpha.example');
+      }
       await page.fill('#editForm [name=path]', '/test');
       if (prefix) await page.fill(targets, prefix + target);
       await page.click('#save');
       await page.waitForSelector('#drawer', { state: 'hidden' });
     }
     await submitRoute();
-    await page.locator('#rows').getByText('Browser draft').waitFor();
+    await page.locator('#rows [aria-expanded=false]').click();
+    await page.locator('#rows').getByText('api.alpha.example/test').waitFor();
     await rollbackLatest();
     await go('routes');
-    await page.locator('#rows').getByText('Browser draft').waitFor({ state: 'hidden' });
+    await page.locator('#rows [aria-expanded]').waitFor({ state: 'hidden' });
     await submitRoute('http://');
     await page.locator('#panel').getByText('待 Owner 审核').waitFor();
     await page.getByRole('button', { name: '审核' }).click();
@@ -164,6 +242,7 @@ const fs = require('node:fs');
     await page.getByRole('button', { name: '批准并发布' }).click();
     await page.waitForSelector('#details', { state: 'hidden' });
     await go('routes');
+    await page.locator('#rows [aria-expanded=false]').click();
     await page.locator('#rows').getByText('Browser draft').waitFor();
     await rollbackLatest();
     await go('keys');
@@ -186,6 +265,7 @@ const fs = require('node:fs');
     assert(await page.isVisible('#logout'));
     const original = await page.inputValue('#raw');
     assert(original.includes('timeout_secs=33'));
+    await siteRules(original);
     const [gateway, first, second] = original.split('[[routes]]');
     await page.fill('#raw', [gateway, second, first].join('[[routes]]'));
     await page.click('#validate');
@@ -242,7 +322,7 @@ const fs = require('node:fs');
     await page.click('#access button');
     await page.waitForSelector('#logout');
     assert(!(await cookie()));
-    const existing = await page.evaluate(async () => {
+    const [existing, viewer] = await page.evaluate(async () => {
       const grant = {
         name: 'Existing QA',
         role: 'operator',
@@ -250,7 +330,10 @@ const fs = require('node:fs');
         domains: ['api.alpha.example'],
         upstream_policy: 'existing',
       };
-      return (await request('keys', grant)).token;
+      return [
+        (await request('keys', grant)).token,
+        (await request('keys', { ...grant, name: 'Viewer QA', role: 'viewer' })).token,
+      ];
     });
     await page.reload();
     await page.waitForSelector('#remember');
@@ -262,6 +345,7 @@ const fs = require('node:fs');
     await go('routes');
     await page.locator('#rows .row').first().click();
     assert(!(await page.isVisible('#new')));
+    assert.equal(await page.locator('.addRule').count(), 0);
     for (const field of ['host', 'aliases', 'path', 'targets']) {
       assert(await page.locator('#editForm [name=' + field + ']').evaluate((el) => el.readOnly));
     }
@@ -272,6 +356,15 @@ const fs = require('node:fs');
     await go('routes');
     await page.selectOption('#peer', 'beta');
     await page.locator('#empty').getByText('当前授权范围内没有路由').waitFor();
+    await page.reload();
+    await page.waitForSelector('#remember');
+    await page.uncheck('#remember');
+    await page.fill('#token', viewer);
+    await page.click('#access button');
+    await page.locator('#rows .row').first().click();
+    assert.equal(await page.locator('.addRule').count(), 0);
+    assert(!(await page.isVisible('#new')));
+    assert(await page.isDisabled('#editForm [name=host]'));
     assert.deepEqual(problems, []);
     console.log('browser · desktop/mobile, key lifecycle, edit, rollback, nodes, access log diff · OK');
   } catch (e) {

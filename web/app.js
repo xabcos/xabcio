@@ -15,8 +15,8 @@ const icons = {
   trash: 'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7',
   copy: 'M8 8h12v13H8zM4 16V3h12',
   logout: 'M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5',
-  edit: 'm15 5 4 4M4 20l1-5L17 3a1.5 1.5 0 0 1 2 0l2 2a1.5 1.5 0 0 1 0 2L9 19ZM13 20h8',
-  stack: 'm12 3 10 5-10 5L2 8zm-10 9 10 5 10-5M2 16l10 5 10-5',
+  chevron: 'm9 6 6 6-6 6',
+  branch: 'M5 4v8a3 3 0 0 0 3 3h11m-4-4 4 4-4 4',
   browser: 'M3 5h18v14H3zM3 10h18M6 7.5h.01m3 0h.01',
   shield: 'M12 3 4 6v6c0 4 4 8 8 9 4-1 8-5 8-9V6ZM8 12l3 3 5-6',
 };
@@ -110,81 +110,196 @@ function status(route) {
   const good = nodes.filter((t) => t.health === 'up').length;
   return good === nodes.length ? 'up' : good ? 'mixed' : 'down';
 }
-function drawTable() {
-  if (!state) return;
-  const pattern = $('search').value.trim().toLowerCase(),
-    filter = $('filter').value;
-  const rows = [];
-  state.routes.forEach((r, i) => {
-    const condition = status(r),
-      rule = r.rule,
-      p = rule.policy || {};
-    if (
-      (filter && condition !== filter) ||
-      (pattern &&
-        ![r.name, r.host, r.path, ...r.aliases, ...rule.targets, ...r.targets.map((t) => t.addr)]
-          .join(' ')
-          .toLowerCase()
-          .includes(pattern))
-    )
-      return;
-    const row = node('button', 'row');
-    row.dataset.id = i;
-    row.onclick = () => openRoute(i);
-    const name = node('span', 'name');
-    name.append(
-      icon(
-        p.trusted_only
-          ? 'shield'
-          : p.file || p.acme
-            ? 'file'
-            : p.redirect
-              ? 'arrow'
-              : rule.targets.length > 1
-                ? 'stack'
-                : r.host.startsWith('admin.') || r.host.startsWith('manage.')
-                  ? 'browser'
-                  : 'route',
-      ),
-      node('span', '', r.name),
-    );
-    const domain = node('span', 'domain', r.host + (r.aliases.length ? ' +' + r.aliases.length : ''));
-    domain.title = [r.host, ...r.aliases].join(', ');
-    domain.append(node('small', '', p.pattern ? '正则匹配' : (p.exact ? '= ' : '') + r.path));
-    const dest = node('span', 'destination');
-    if (rule.targets.length) {
-      dest.textContent = rule.targets[0];
-      if (rule.targets.length > 1)
-        dest.append(node('small', '', '另有 ' + (rule.targets.length - 1) + ' 个地址'));
-    } else
-      dest.append(
-        node(
-          'span',
-          '',
-          p.file
-            ? '静态文件 · ' + p.file
-            : p.acme
-              ? 'ACME 验证'
-              : p.redirect
-                ? '301 重定向'
-                : 'HTTP ' + p.status,
-        ),
-      );
-    row.append(
-      name,
-      domain,
-      dest,
-      node('span', 'num', fmt(r.requests)),
-      badge(statusNames[condition], condition),
-      icon('edit'),
-    );
-    rows.push(row);
+// Match Snapshot::build. Sort a view only, never the array used for edits and stats.
+function priority(a, b) {
+  const left = a.route.rule.policy, right = b.route.rule.policy;
+  return Number(!!right?.exact) - Number(!!left?.exact)
+    || b.route.path.length - a.route.path.length
+    || Number(right?.pattern != null) - Number(left?.pattern != null)
+    || a.index - b.index;
+}
+function destination(rule) {
+  const p = rule.policy || {};
+  const dest = node('span', 'destination');
+  if (rule.targets.length) {
+    dest.textContent = rule.targets[0];
+    if (rule.targets.length > 1) dest.append(node('small', '', '另有 ' + (rule.targets.length - 1) + ' 个地址'));
+  } else {
+    const label = p.file ? '静态文件 · ' + p.file : p.acme ? 'ACME 验证' : p.redirect ? '301 重定向'
+      : p.status ? 'HTTP ' + p.status : '本地响应';
+    dest.append(node('span', '', label));
+  }
+  return dest;
+}
+function siteDestination(rules) {
+  const targets = new Set(rules.flatMap(({ route }) => route.rule.targets));
+  const local = rules.some(({ route }) => !route.rule.targets.length);
+  const dest = node('span', 'destination');
+  if (targets.size === 1) dest.textContent = targets.values().next().value;
+  if (targets.size > 1) dest.append(node('span', '', targets.size + ' 个上游地址'));
+  if (local) dest.append(node(targets.size ? 'small' : 'span', '', '本地响应'));
+  return dest;
+}
+function rowTitle(symbol, title, aliases, subtitle) {
+  const name = node('span', 'name'), text = node('span', '', title);
+  if (subtitle) text.append(node('small', '', subtitle));
+  if (aliases.length) {
+    const summary = symbol === 'chevron' ? aliases.length + ' 个别名'
+      : '别名 · ' + aliases[0] + (aliases.length > 1 ? ' +' + (aliases.length - 1) : '');
+    const alias = node('small', '', summary);
+    alias.title = aliases.join(', ');
+    text.append(alias);
+  }
+  name.append(icon(symbol), text);
+  return name;
+}
+function makeRow(name, match, dest, action) {
+  const button = node('button', 'row');
+  button.type = 'button';
+  button.onclick = action;
+  const num = node('span', 'num'), count = node('span'), failures = node('small');
+  num.append(count, failures);
+  const health = badge('', 'local'), label = node('span');
+  health.append(label);
+  button.append(name, match, dest, num, health);
+  let lastRequests, lastErrors, lastHealth;
+  return {
+    button,
+    update(requests, errors, condition) {
+      if (requests !== lastRequests) count.textContent = fmt(requests);
+      if (errors !== lastErrors) failures.textContent = errors ? '5xx · ' + fmt(errors) : '';
+      if (condition !== lastHealth) {
+        health.className = 'badge ' + condition;
+        label.textContent = statusNames[condition];
+      }
+      lastRequests = requests;
+      lastErrors = errors;
+      lastHealth = condition;
+    },
+  };
+}
+function ruleRow({ route: r, index }, single) {
+  const p = r.rule.policy || {};
+  const match = node('span', 'domain', r.path);
+  match.append(node('small', '', p.exact ? '精确' : p.pattern != null ? '正则 · ' + p.pattern : '前缀'));
+  const symbol = p.trusted_only ? 'shield' : single ? 'browser' : 'branch';
+  const subtitle = single && r.name !== r.host && r.name !== r.host + r.path ? r.name : '';
+  const name = rowTitle(symbol, single ? r.host : r.name, r.aliases, subtitle);
+  return makeRow(name, match, destination(r.rule), () => openRoute(index));
+}
+function makeSite(host, rules, { expanded = false, folded = false } = {}) {
+  const box = node('div', 'site');
+  const line = node('div', 'siteLine');
+  box.append(line);
+  const site = { box, rules };
+  if (rules.length === 1) {
+    rules[0].row = ruleRow(rules[0], true);
+    line.append(rules[0].row.button);
+  } else {
+    const aliases = [...new Set(rules.flatMap(({ route }) => route.aliases.map((a) => a.toLowerCase())))];
+    site.expanded = expanded;
+    site.folded = folded;
+    site.match = node('span', 'domain ruleCount');
+    site.children = node('div', 'siteRules');
+    const name = rowTitle('chevron', host, aliases);
+    site.row = makeRow(name, site.match, siteDestination(rules), () => {
+      if (site.filtering) site.folded = !site.folded;
+      else site.expanded = !site.expanded;
+      drawTable();
+    });
+    site.children.id = 'rules-' + rules[0].index;
+    site.row.button.setAttribute('aria-controls', site.children.id);
+    site.match.title = '筛选时显示匹配数与规则总数，请求数和状态汇总整个站点';
+    line.append(site.row.button);
+    box.append(site.children);
+  }
+  if (!$('new').hidden) {
+    const add = node('button', 'icon plain addRule');
+    add.type = 'button';
+    add.title = '为 ' + host + ' 新增规则';
+    add.setAttribute('aria-label', add.title);
+    add.append(icon('plus'));
+    add.onclick = () => openRoute(null, host);
+    line.append(add);
+  }
+  return site;
+}
+function groupSites(routes, previous) {
+  const groups = new Map();
+  routes.forEach((route, index) => {
+    const host = route.host.toLowerCase();
+    if (!groups.has(host)) groups.set(host, []);
+    const search = [host, route.name, route.path, route.rule.policy?.pattern, ...route.aliases,
+      ...route.rule.targets, ...route.targets.map((t) => t.addr)].join(' ').toLowerCase();
+    groups.get(host).push({ route, index, search });
   });
-  const focused = document.activeElement?.dataset.id;
-  $('rows').replaceChildren(...rows);
-  if (focused) rows.find((r) => r.dataset.id === focused)?.focus({ preventScroll: true });
-  $('count').textContent = rows.length;
-  $('empty').hidden = !!rows.length;
+  const sites = new Map();
+  for (const [host, rules] of groups) {
+    sites.set(host, makeSite(host, rules.sort(priority), previous?.get(host)));
+  }
+  $('rows').replaceChildren(...Array.from(sites.values(), (site) => site.box));
+  return sites;
+}
+function siteHealth(conditions) {
+  // A local response says nothing about upstream reachability.
+  if (conditions.size > 1) conditions.delete('local');
+  if (conditions.size === 1) return conditions.values().next().value;
+  if (conditions.has('down') || conditions.has('mixed')) return 'mixed';
+  return conditions.has('pending') ? 'pending' : 'up';
+}
+function drawSite(site, query, filter, reset) {
+  const { rules, children } = site;
+  let requests = 0, failures = 0;
+  const conditions = new Set();
+  for (const entry of rules) {
+    entry.health = status(entry.route);
+    conditions.add(entry.health);
+    requests += entry.route.requests;
+    failures += entry.route.failures;
+  }
+  const health = siteHealth(conditions);
+  // A mixed site can have individually healthy and unhealthy rules.
+  const partial = filter === 'mixed' && health === 'mixed';
+  let hits = 0;
+  for (const entry of rules) {
+    const affected = partial && entry.health === 'down';
+    entry.hit = (!filter || filter === entry.health || affected) && entry.search.includes(query);
+    if (entry.hit) hits++;
+  }
+  if (reset) site.folded = false;
+  site.box.hidden = !hits;
+  if (!hits) return 0;
+  if (children) {
+    // Keep manual expansion independent of the temporary search view.
+    site.filtering = !!(query || filter);
+    const open = site.filtering ? !site.folded : site.expanded;
+    children.hidden = !open;
+    site.row.button.setAttribute('aria-expanded', open);
+    site.match.textContent = (hits === rules.length ? '' : hits + ' / ') + rules.length + ' 条规则';
+    site.row.update(requests, failures, health);
+    if (!open) return hits;
+  }
+  for (const entry of rules) {
+    if (!entry.row) {
+      entry.row = ruleRow(entry, false);
+      children.append(entry.row.button);
+    }
+    entry.row.button.hidden = !entry.hit;
+    if (entry.hit) entry.row.update(entry.route.requests, entry.route.failures, entry.health);
+  }
+  return hits;
+}
+function drawTable(event) {
+  if (!state) return;
+  const query = $('search').value.trim().toLowerCase(), filter = $('filter').value;
+  let visible = 0, matches = 0;
+  for (const site of state.sites.values()) {
+    const hits = drawSite(site, query, filter, !!event);
+    if (hits) visible++;
+    matches += hits;
+  }
+  $('count').textContent = visible + ' 个站点 · ' + matches + ' 条规则';
+  $('empty').hidden = !!visible;
   $('empty').textContent = state.routes.length
     ? '没有匹配的路由'
     : $('new').hidden
@@ -234,7 +349,8 @@ function metrics(reset) {
 }
 function sync(data) {
   const changed = data.revision !== state?.revision;
-  state = data;
+  state = { ...data, sites: groupSites(data.routes, state?.sites) };
+  state.names = new Set(data.routes.map((r) => r.name.trim()));
   dirty = false;
   main.hidden = false;
   $('logout').hidden = !auth && !fleet.active;
@@ -317,7 +433,7 @@ function ask(title, text, ok) {
   box.showModal();
   return new Promise((resolve) => (box.onclose = () => resolve(box.returnValue === 'ok')));
 }
-function openRoute(i) {
+function openRoute(i, host = '') {
   if (dirty) {
     location.hash = 'config';
     return note('请先保存或放弃 TOML 草稿');
@@ -328,15 +444,15 @@ function openRoute(i) {
   const r = state.routes[i],
     rule = r?.rule || {
       name: '',
-      host: '',
-      path: '/',
+      host,
+      path: host ? '' : '/',
       targets: [],
       cors: [],
       timeout_secs: 3600,
       max_body_mib: 200,
     };
   const local = r && !rule.targets.length;
-  $('editTitle').textContent = !r ? '新建路由' : '编辑路由';
+  $('editTitle').textContent = r ? '编辑规则' : host ? '新增规则' : '新建路由';
   const form = $('editForm');
   for (const el of form.querySelectorAll('[name]')) {
     const value = rule[el.name] ?? '';
@@ -345,6 +461,7 @@ function openRoute(i) {
   $('targetField').hidden = $('limitField').hidden = !!local;
   form.elements.namedItem('targets').required = !local;
   const policy = rule.policy;
+  $('pathLabel').textContent = policy?.exact ? '精确路径' : '路径前缀';
   $('advanced').hidden = !policy;
   if (policy) {
     const labels = [
@@ -379,8 +496,26 @@ function openRoute(i) {
   );
   $('drawer').showModal();
   fleet.services(!local && !readOnly);
-  if (!policy) form.elements.namedItem('name').focus();
+  nameHint();
+  if (!readOnly) form.elements.namedItem(r ? 'name' : host ? 'path' : 'host').focus();
 }
+function automaticName(host, path) {
+  const base = host.toLowerCase() + (path === '/' ? '' : path);
+  // Valid hosts and paths are ASCII. Keep generated names within the 128-byte limit.
+  const current = state.routes[index]?.name.trim();
+  let candidate = base.slice(0, 128);
+  for (let n = 2; candidate !== current && state.names.has(candidate); n++) {
+    const suffix = ' #' + n;
+    candidate = base.slice(0, 128 - suffix.length) + suffix;
+  }
+  return candidate;
+}
+function nameHint() {
+  const form = $('editForm').elements;
+  const host = form.host.value.trim(), path = form.path.value.trim();
+  form.namedItem('name').placeholder = host && path ? '自动 · ' + automaticName(host, path) : '留空自动生成';
+}
+$('editForm').elements.host.oninput = $('editForm').elements.path.oninput = nameHint;
 async function update(path, body = {}, inDrawer = false) {
   if (saving) return;
   saving = true;
@@ -413,6 +548,7 @@ $('editForm').onsubmit = (e) => {
   const rule = Object.fromEntries(new FormData(e.target));
   rule.aliases = rule.aliases.trim().split(/\s+/).filter(Boolean);
   for (const k of ['name', 'host', 'path']) rule[k] = rule[k].trim();
+  if (!rule.name) rule.name = automaticName(rule.host, rule.path);
   for (const k of ['targets', 'cors'])
     rule[k] = rule[k]
       .split('\n')
