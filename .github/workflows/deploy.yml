@@ -1,0 +1,61 @@
+name: Roll out XABCIO
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Check without switching, or deploy
+        type: choice
+        options: [plan, apply]
+        default: plan
+        required: true
+      target:
+        description: All nodes in order, or a single node ID
+        type: string
+        default: all
+        required: true
+      revision:
+        description: Full SHA from a successful main build (empty for current main)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+jobs:
+  rollout:
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the verified main build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ inputs.revision || github.sha }}
+        run: deploy/artifact "$REVISION" "$RUNNER_TEMP/dist"
+      - name: Verify the fleet and run the selected operation
+        env:
+          MODE: ${{ inputs.mode }}
+          TARGET: ${{ inputs.target }}
+          XABCIO_HOSTS: ${{ secrets.XABCIO_HOSTS }}
+          XABCIO_SSH_KEY: ${{ secrets.XABCIO_SSH_KEY }}
+          XABCIO_KNOWN_HOSTS: ${{ secrets.XABCIO_KNOWN_HOSTS }}
+        run: |
+          set -eu
+          umask 077
+          private=$(mktemp -d)
+          trap 'rm -rf "$private"' EXIT
+          printf '%s\n' "${XABCIO_HOSTS:?}" > "$private/hosts"
+          printf '%s\n' "${XABCIO_SSH_KEY:?}" > "$private/key"
+          printf '%s\n' "${XABCIO_KNOWN_HOSTS:?}" > "$private/known_hosts"
+          unset XABCIO_HOSTS XABCIO_SSH_KEY XABCIO_KNOWN_HOSTS
+          deploy/rollout "$MODE" --target="$TARGET" --dist "$RUNNER_TEMP/dist" --inventory "$private/hosts" --identity "$private/key" --known-hosts "$private/known_hosts"

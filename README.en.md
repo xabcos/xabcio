@@ -55,6 +55,10 @@ python3 tests/upgrade.py target/release/xabcio
 
 The last command checks connection draining. On Linux with a user systemd instance, add `--systemd` to test listener handoff between processes.
 
+## Rolling deployments
+
+CI builds and tests the Linux binary. The [manual workflow](.github/workflows/deploy.yml) and `deploy/rollout` preflight the selected nodes before switching them one at a time. Start with `deploy/rollout status` and `deploy/rollout plan`. See the [deployment guide](deploy/rollout.md) for inventory, credentials and rollback.
+
 ## License
 
 XABCIO is licensed under the [Apache License 2.0](LICENSE) (`Apache-2.0`).

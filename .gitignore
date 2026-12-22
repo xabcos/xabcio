@@ -6,6 +6,9 @@
 /backup/
 /build/
 /run/
+/dist/
+/deploy/hosts
+/deploy/known_hosts
 /certs/
 /xabcio.toml
 /xabcio.toml.*

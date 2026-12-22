@@ -59,6 +59,8 @@ systemctl --user daemon-reload
 
 ## 受管 Node 热升级
 
+多节点部署可通过 [GitHub Actions 或本机命令逐台发布](rollout.md)，两个入口都使用下方的 systemd 交接机制。
+
 适用于已运行 0.2.5 或更新版本、使用随附 `xabcio-node.service` 和 `reload` 的 Linux 用户服务。需要支持 pidfd 的 Linux 和 Python 3.9+，已在 systemd 252 验证。先在独立端口验证可信的候选二进制、证书和上游。以下命令使用默认的 node.toml 和 xabcio.toml，需在同一台机器执行。安装低端口能力需要管理员权限。
 
 ```sh

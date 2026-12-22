@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Stage a verified build everywhere before asking a single Node to switch."""
+import argparse
+import concurrent.futures
+import contextlib
+import gzip
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def inventory(path):
+    hosts = {}
+    for line in path.read_text().splitlines():
+        row = line.partition("#")[0].split()
+        if not row:
+            continue
+        if (len(row) not in (2, 3) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", row[0])
+                or not re.fullmatch(r"[\w.]+@[\w.][\w.-]*", row[1])
+                or row[0] in hosts or row[0] == "all"
+                or any(h == row[1] for h, _ in hosts.values())
+                or (len(row) == 3 and row[2] not in ("sudo", "docker"))):
+            raise ValueError("invalid or duplicate inventory entry")
+        hosts[row[0]] = (row[1], row[2] if len(row) == 3 else "sudo")
+    if not hosts:
+        raise ValueError("empty inventory")
+    return hosts
+
+
+def artifact(directory):
+    revision = directory / "REVISION"
+    sha = revision.read_text().strip() if revision.is_file() else None
+    data = (directory / "xabcio").read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if ((sha is not None and not re.fullmatch("[0-9a-f]{40}", sha))
+            or (directory / "SHA256SUMS").read_text().split() != [digest, "xabcio"]
+            or data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\x3e\x00"):
+        raise ValueError("expected a verified x86_64 Linux artifact")
+    print(f"{sha or 'local build'}  binary {digest}", flush=True)
+    return digest, gzip.compress(data, compresslevel=1)
+
+
+@contextlib.contextmanager
+def connect(name, host, options):
+    args = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+            "-oConnectTimeout=10", "-oServerAliveInterval=10", "-oServerAliveCountMax=3",
+            "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oLogLevel=ERROR"]
+    if options.identity:
+        args.extend(["-oIdentitiesOnly=yes", "-i", str(options.identity)])
+    if options.known_hosts:
+        args.extend(["-F", "/dev/null", "-oUserKnownHostsFile=" + str(options.known_hosts)])
+    remote = shlex.quote((HERE / "remote.py").read_text())
+    args.extend([host, 'cd "$HOME/0/xabcio" && exec python3 -u -c ' + remote])
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc:
+        def call(command, payload=b"", **params):
+            try:
+                header = json.dumps(dict(command=command, size=len(payload), **params))
+                proc.stdin.write(header.encode() + b"\n" + payload)
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                if not line:
+                    raise ConnectionError()
+                result = json.loads(line)
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"{name}: SSH or protocol failure during {command}") from exc
+            if "error" in result:
+                raise RuntimeError(f"{name}: {result['error']}")
+            return result
+        try:
+            yield call
+        finally:
+            with contextlib.suppress(BrokenPipeError):
+                proc.stdin.close()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+
+
+def confirm(control, expected, seconds=30):
+    deadline = time.monotonic() + seconds
+    while True:
+        active = control("fleet")
+        if all(active.get(k) == v["revision"] for k, v in expected.items()):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Control has not confirmed the expected online nodes and revisions")
+        time.sleep(1)
+
+
+def run(options):
+    hosts = inventory(options.inventory)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        for name in hosts:
+            print(f"::add-mask::{name}", flush=True)
+    first = next(iter(hosts))
+    if options.target != "all" and options.target not in hosts:
+        raise ValueError("unknown target")
+    selected = [k for k in hosts if options.target in ("all", k)]
+    if options.mode != "status":
+        directory = options.dist
+        if directory is None:
+            root = HERE.parent
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root,
+                                               text=True).strip()
+            directory = root / "target" / "releases" / revision
+            marker = directory / "REVISION"
+            if not marker.is_file() or marker.read_text().strip() != revision:
+                subprocess.run([HERE / "artifact", revision, directory], cwd=root, check=True)
+        digest, data = artifact(directory)
+    with contextlib.ExitStack() as stack:
+        channels, states = {}, {}
+        for name in dict.fromkeys([first, *selected]):
+            host, _ = hosts[name]
+            call = stack.enter_context(connect(name, host, options))
+            channels[name] = call
+            state = states[name] = call("inspect", control=name == first,
+                                        lock=options.mode != "status")
+            print(f"{name}: {state['build']}  PID {state['pid']}  {state['routes']} routes  "
+                  f"{state['targets']} healthy targets  {state['digest'][:12]}", flush=True)
+        control = channels[first]
+        confirm(control, states, 5)
+        if options.mode == "status":
+            return
+        # A Control-only rollout must also wait for its other online peers to return.
+        if first in selected:
+            for peer, revision in control("fleet").items():
+                states.setdefault(peer, {"revision": revision})
+        reload_hash = hashlib.sha256((HERE / "reload").read_bytes()).hexdigest()
+
+        def stage(name):
+            result = channels[name]("stage", data, binary_sha=digest, capability=hosts[name][1],
+                                    reload=reload_hash)
+            print(f"{name}: validated {result['version']}  {result['operation']}", flush=True)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(stage, selected))
+        if options.mode == "plan":
+            print("Preflight passed. No service changed.")
+            return
+        for name in selected:
+            confirm(control, states, 5)
+            print(f"{name}: applying", flush=True)
+            state = states[name] = channels[name]("apply")
+            if state["digest"] != digest:
+                raise RuntimeError(f"{name}: installed binary mismatch")
+            confirm(control, states)
+            time.sleep(3)
+            observed = channels[name]("inspect", control=name == first, lock=False)
+            if observed != state:
+                raise RuntimeError(f"{name}: process or configuration changed during observation")
+            confirm(control, states, 5)
+            print(f"{name}: verified {state['build']}  {digest[:12]}", flush=True)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("mode", choices=["status", "plan", "apply"], nargs="?", default="status")
+    p.add_argument("--target", default="all", help="one Control node ID or all")
+    p.add_argument("--inventory", type=Path, default=Path.home() / ".config/xabcio/hosts")
+    p.add_argument("--identity", type=Path)
+    p.add_argument("--known-hosts", type=Path)
+    p.add_argument("--dist", type=Path, help="local verified artifact instead of current main CI")
+    try:
+        run(p.parse_args())
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Stopped: {error}")

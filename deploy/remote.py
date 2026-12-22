@@ -1,0 +1,235 @@
+"""Ephemeral Linux worker for rollout. Secrets and configuration stay on the host."""
+import fcntl
+import gzip
+import hashlib
+import http.client
+import json
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+LIVE = Path("xabcio")
+NEXT = Path("xabcio.next")
+NODE = "xabcio-node.service"
+CONTROL = "xabcio-control.service"
+
+
+class Rejected(Exception):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise Rejected(message)
+
+
+def run(*args, timeout=20, env=None):
+    try:
+        return subprocess.check_output(args, timeout=timeout, env=env, stderr=subprocess.DEVNULL,
+                                       stdin=subprocess.DEVNULL, text=True).strip()
+    except (subprocess.SubprocessError, OSError) as error:
+        raise Rejected(f"{Path(args[0]).name} failed at {args[1]}") from error
+
+
+def system(*args, timeout=15):
+    return run("systemctl", "--user", *args, timeout=timeout)
+
+
+def pid(unit):
+    value = int(system("show", unit, "-p", "MainPID", "--value"))
+    require(value > 1 and system("is-active", unit) == "active", "service is not active")
+    return value
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def capability(path):
+    if "security.capability" in os.listxattr(path):
+        return os.getxattr(path, "security.capability")
+
+
+def prepare_capability(path, method):
+    if capability(LIVE):
+        if method == "docker":
+            # This opt-in helper runs only on the production Linux host.
+            run("docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+                "--cap-drop=ALL", "--cap-add=SETFCAP", "--security-opt=no-new-privileges",
+                "--mount", f"type=bind,src={path.resolve()},dst=/candidate",
+                "xabcio-setcap:1")
+        else:
+            run("sudo", "-n", "/usr/sbin/setcap", "cap_net_bind_service=ep", str(path.resolve()))
+    require(capability(path) == capability(LIVE), "file capabilities do not match")
+
+
+def restart_control():
+    # Snapshot closed redb. Complete this unit even if the SSH client disconnects.
+    backup = Path("backup") / ("rollout-" + time.strftime("%Y%m%d-%H%M%S"))
+    backup.mkdir(mode=0o700, parents=True)
+    run("systemd-run", "--user", "--wait", "--collect", "--quiet",
+        "--working-directory=" + str(Path.cwd()), "/bin/sh", "-eu", "-c", """
+        umask 077
+        trap 'systemctl --user start "$2"' EXIT
+        systemctl --user stop "$2"
+        cp data/xabcio.redb "$1/xabcio.redb"
+        cmp data/xabcio.redb "$1/xabcio.redb"
+        """, "snapshot", str(backup), CONTROL, timeout=120)
+    require(os.path.samefile(f"/proc/{pid(CONTROL)}/exe", LIVE), "Control did not switch")
+
+
+class Worker:
+    def __init__(self):
+        env = dict(line.split("=", 1) for line in Path("admin.env").read_text().splitlines()
+                   if line.startswith(("XABCIO_ADMIN_TOKEN=", "XABCIO_ADMIN_PORT=")))
+        self.token = env["XABCIO_ADMIN_TOKEN"].strip()
+        self.port = int(env.get("XABCIO_ADMIN_PORT", "9080"))
+        self.control = Path("run/control.sock").is_socket()
+        self.promoted = False
+        self.candidate = None
+        self.lock = None
+
+    def fleet(self):
+        body = json.dumps(dict(method="GET", path="/api/nodes", query="", auth=self.token,
+                               client="127.0.0.1", body=None)).encode()
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(5)
+            # Type=exec can be active before Control recreates its local socket.
+            try:
+                conn.connect("run/control.sock")
+            except (FileNotFoundError, ConnectionRefusedError):
+                return {}
+            conn.sendall(struct.pack("!I", len(body)) + body)
+            with conn.makefile("rb") as stream:
+                length, = struct.unpack("!I", stream.read(4))
+                require(length <= 4 * 1024 * 1024, "invalid Control message")
+                reply = json.loads(stream.read(length))
+        require(reply["code"] == 200, "Control refused the health check")
+        return {n["id"]: n["revision"] for n in reply["data"] if n["online"]}
+
+    def state(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/api/state", headers={"X-Xabcio": "1",
+                         "Authorization": "Bearer " + self.token})
+            response = conn.getresponse()
+            require(response.status == 200, "local admin check failed")
+            data = json.loads(response.read())
+        finally:
+            conn.close()
+        require(data["pid"] == pid(NODE), "systemd and admin PID differ")
+        require(data["source"].encode() == Path("xabcio.toml").read_bytes(),
+                "disk configuration differs from the running snapshot")
+        targets = {t["addr"]: t["health"] for r in data["routes"] for t in r["targets"]}
+        require(all(v == "up" for v in targets.values()), "unhealthy upstream")
+        if self.promoted:
+            require(not any(r["diagnostics"]["gateway_5xx"] for r in data["routes"]),
+                    "new Node reported gateway 5xx")
+        return dict(pid=data["pid"], build=data["build"], revision=data["revision"],
+                    routes=len(data["routes"]), targets=len(targets), digest=digest(LIVE))
+
+    def inspect(self, control, lock):
+        require(self.control == control, "unexpected Control host")
+        if control:
+            pid(CONTROL)
+        if lock:
+            self.lock = open("run/upgrade.lock", "a")
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.before = self.state()
+        return self.before
+
+    def unchanged(self):
+        require(self.lock and self.before == self.state(), "Node changed during preparation")
+        require(not any(os.path.lexists(p) for p in [NEXT, "run/xabcio", "run/upgrade.sock"]),
+                "another upgrade is pending")
+        require(digest(Path("reload")) == self.reload_hash, "unexpected reload helper")
+        require(all(digest(path) == value for path, value in self.files.items()),
+                "node settings changed during preparation")
+
+    def stage(self, payload, binary_sha, capability, reload):
+        self.reload_hash = reload
+        files = [Path("node.toml"), Path("admin.env")]
+        if self.control:
+            files.append(Path("control.toml"))
+        self.files = {p: digest(p) for p in files}
+        self.unchanged()
+        require(" --node " in system("show", NODE, "-p", "ExecReload", "--value"),
+                "systemd Node does not support listener handoff")
+        if binary_sha != self.before["digest"]:
+            group = system("show", NODE, "-p", "ControlGroup", "--value")
+            procs = Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.procs"
+            if group and procs.exists():
+                require(procs.read_text().split() == [str(self.before["pid"])],
+                        "previous Node is still draining")
+        if self.control:
+            require(Path("data/xabcio.redb").is_file(), "expected default Control database")
+        self.tmp = tempfile.TemporaryDirectory(dir="run", prefix="rollout-")
+        path = Path(self.tmp.name) / "candidate"
+        data = gzip.decompress(payload)
+        require(hashlib.sha256(data).hexdigest() == binary_sha, "artifact digest mismatch")
+        path.write_bytes(data)
+        path.chmod(0o700)
+        prepare_capability(path, capability)
+        require(digest(path) == binary_sha, "staged binary changed")
+        version = run(str(path), "--version").split()
+        require(len(version) == 2 and version[0] == "xabcio", "unexpected candidate")
+        run(str(path), "check", "xabcio.toml", env=dict(os.environ, XABCIO_ADMIN_TOKEN=self.token))
+        self.expected = binary_sha
+        self.version = version[1]
+        self.candidate = path
+        same = binary_sha == self.before["digest"]
+        return dict(version=self.version, operation="skip" if same else "reload")
+
+    def apply(self):
+        require(self.candidate, "candidate missing")
+        self.unchanged()
+        require(digest(self.candidate) == self.expected, "candidate changed")
+        if self.expected != self.before["digest"]:
+            os.link(self.candidate, NEXT)
+            try:
+                system("reload", NODE, timeout=90)
+            finally:
+                if NEXT.exists() and NEXT.samefile(self.candidate):
+                    NEXT.unlink()
+            require(pid(NODE) != self.before["pid"], "Node handoff not confirmed")
+            self.promoted = True
+        current = self.state()
+        require(current["digest"] == self.expected and current["build"] == self.version,
+                "incorrect Node build")
+        if self.control and not os.path.samefile(f"/proc/{pid(CONTROL)}/exe", LIVE):
+            restart_control()
+        return current
+
+
+def main():
+    os.umask(0o077)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    worker = Worker()
+    methods = {"inspect": worker.inspect, "stage": worker.stage, "apply": worker.apply,
+               "fleet": worker.fleet}
+    stream = sys.stdin.buffer
+    for line in stream:
+        signal.alarm(300)
+        request = json.loads(line)
+        method = methods[request.pop("command")]
+        size = request.pop("size")
+        if size:
+            request["payload"] = stream.read(size)
+        print(json.dumps(method(**request)), flush=True)
+        signal.alarm(0)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        # Remote commands may include paths or credentials. Return only safe diagnostics.
+        message = str(error) if isinstance(error, Rejected) else type(error).__name__
+        print(json.dumps({"error": message}), flush=True)
+        sys.exit(1)

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Only trust a completed CI build on main. Never fetch a PR's artifact.
+set -euo pipefail
+sha=${1:-$(git rev-parse HEAD)}
+dest=${2:-target/dist}
+[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full commit SHA" >&2; exit 1; }
+repo=xabcos/xabcio
+run=$(gh run list -R "$repo" --workflow ci.yml --commit "$sha" --branch main --status success \
+    --json databaseId,event --jq 'map(select(.event == "push" or .event == "workflow_dispatch"))[0].databaseId // empty')
+[[ "$run" =~ ^[0-9]+$ ]] || { echo "No successful main CI run for $sha" >&2; exit 1; }
+mkdir -p "$dest"
+tmp=$(mktemp -d "$dest/.download.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+gh run download "$run" -R "$repo" -n xabcio-linux-x86_64 -D "$tmp"
+test "$(cat "$tmp/REVISION")" = "$sha"
+test "$(cat "$tmp/SHA256SUMS")" = "$(cd "$tmp" && shasum -a 256 xabcio)"
+mv "$tmp/xabcio" "$tmp/REVISION" "$tmp/SHA256SUMS" "$dest/"
+echo "Verified main revision $sha from run $run"

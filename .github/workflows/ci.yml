@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare native tools
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: crates-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build and check
+        run: |
+          cargo fmt --check
+          cargo build --release --locked
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          target/release/xabcio check examples/quickstart.toml
+          target/release/xabcio check xabcio.example.toml
+      - name: Gateway, fleet and managed listener handoff
+        run: |
+          ulimit -n 4096
+          python3 -B tests/rollout.py
+          python3 -B tests/gateway.py target/release/xabcio
+          CHECK_DOCS=1 python3 -B tests/fleet.py target/release/xabcio
+          python3 -B tests/upgrade.py target/release/xabcio --systemd
+          python3 -B tests/rollout_systemd.py target/release/xabcio
+      - name: Package the tested Linux binary
+        run: |
+          mkdir dist
+          install -m 755 target/release/xabcio dist/xabcio
+          cd dist
+          required=$(readelf --version-info xabcio | grep -oE 'GLIBC_[0-9.]+' | sort -V | tail -1)
+          echo "Requires $required"
+          test -n "$required"
+          dpkg --compare-versions "${required#GLIBC_}" le 2.34
+          echo "$GITHUB_SHA" > REVISION
+          sha256sum xabcio > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          name: xabcio-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
