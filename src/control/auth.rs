@@ -65,12 +65,15 @@ pub struct Key {
     #[serde(default)]
     smart: bool,
     created_at: u64,
-    revoked_at: Option<u64>,
+    pub(super) revoked_at: Option<u64>,
 }
 fn constant_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && openssl::memcmp::eq(a.as_bytes(), b.as_bytes())
 }
 impl Key {
+    pub(super) fn active(&self, at: u64) -> bool {
+        self.revoked_at.is_none() && self.grant.expires_at.is_none_or(|t| t > at)
+    }
     pub fn upstreams(&self) -> Upstreams {
         if self.smart {
             Upstreams::Smart
@@ -174,10 +177,7 @@ impl Hub {
                 .map_err(internal)?
                 .ok_or_else(unauthorized)?
         };
-        if key.revoked_at.is_some()
-            || key.grant.expires_at.is_some_and(|t| t <= now())
-            || !constant_eq(&key.digest, &proof)
-        {
+        if !key.active(now()) || !constant_eq(&key.digest, &proof) {
             return Err(unauthorized());
         }
         if !key.grant.ips.is_empty() && !key.grant.ips.iter().any(|net| net.contains(&c.client)) {
@@ -207,12 +207,13 @@ impl Hub {
                     .expires_at
                     .unwrap_or(u64::MAX)
                     .min(at + 30 * 86400);
-                if until <= at {
-                    return Err(Answer::error(401, "密钥已过期"));
-                }
-                self.db
+                if !self
+                    .db
                     .set_session(id, Some((until, &key.id, &key.digest)))
-                    .map_err(internal)?;
+                    .map_err(internal)?
+                {
+                    return Err(Answer::error(401, "密钥已失效"));
+                }
                 Ok(json!({"max_age": until - at}))
             }
             "DELETE" => {
@@ -229,14 +230,7 @@ impl Hub {
             return Err(denied());
         }
         match (c.method.as_str(), id) {
-            ("GET", None) => Ok(json!(
-                self.db
-                    .recent::<Key>(KEYS, 500)
-                    .map_err(internal)?
-                    .iter()
-                    .map(Key::public)
-                    .collect::<Vec<_>>()
-            )),
+            ("GET", None) => Ok(Value::Array(self.db.active_keys().map_err(internal)?)),
             ("POST", None) => {
                 let mut body = c.body.clone();
                 let upstream_policy = body
@@ -291,20 +285,12 @@ impl Hub {
                     .map_err(internal)?;
                 Ok(json!({"key":key.public(),"token":token}))
             }
-            ("DELETE", Some(id)) => {
-                let mut key: Key = self
-                    .db
-                    .get(KEYS, id)
-                    .map_err(internal)?
-                    .ok_or_else(|| Answer::error(404, "找不到密钥"))?;
-                if key.revoked_at.is_none() {
-                    key.revoked_at = Some(now());
-                    self.db
-                        .record(KEYS, id, &key, "key.revoked", &actor.id, "")
-                        .map_err(internal)?;
-                }
-                Ok(key.public())
-            }
+            ("DELETE", Some(id)) => self
+                .db
+                .revoke_key(id, &actor.id)
+                .map_err(internal)?
+                .map(|key| key.public())
+                .ok_or_else(|| Answer::error(404, "找不到密钥")),
             _ => Err(Answer::error(405, "不支持此操作")),
         }
     }

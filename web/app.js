@@ -64,6 +64,7 @@ let state,
   timer,
   dirty = false,
   refreshing = false,
+  refreshPending = false,
   saving = false,
   samples = [];
 const fmt = (n) => n.toLocaleString('en-US');
@@ -369,7 +370,11 @@ function connected(flag) {
   $('connection').textContent = flag ? '运行中' : '未连接';
 }
 async function refresh(force = false) {
-  if (refreshing || saving || (!force && (document.hidden || $('auth').open))) return;
+  if (refreshing) {
+    refreshPending ||= force;
+    return;
+  }
+  if (saving || (!force && (document.hidden || $('auth').open))) return;
   refreshing = true;
   try {
     if (!(await fleet.ready(force))) return;
@@ -407,6 +412,10 @@ async function refresh(force = false) {
     }
   } finally {
     refreshing = false;
+    if (refreshPending) {
+      refreshPending = false;
+      refresh(true);
+    }
   }
 }
 function draft() {
@@ -655,6 +664,43 @@ function navigate() {
   window.scrollTo(0, 0);
   if (fleet.active) refresh(true);
 }
+// The tab strip scrolls natively. Only horizontal touch gestures in the page switch tabs.
+function swipeNavigation() {
+  const mobile = matchMedia('(max-width: 1100px)');
+  let start, suppressUntil = 0;
+  document.addEventListener('pointerdown', (e) => {
+    start = null;
+    suppressUntil = 0;
+    if (!mobile.matches || e.pointerType !== 'touch' || !e.isPrimary || !main.contains(e.target)) return;
+    if (e.clientX < 24 || e.clientX > innerWidth - 24 || !getSelection().isCollapsed) return;
+    if (e.target.closest('a, button:not(.row), label, input, textarea, select, summary, [contenteditable], pre, .editor')) return;
+    for (let el = e.target; el !== main; el = el.parentElement) {
+      if (el.scrollWidth > el.clientWidth + 1 && /auto|scroll/.test(getComputedStyle(el).overflowX)) return;
+    }
+    start = { id: e.pointerId, x: e.clientX, y: e.clientY };
+  }, { passive: true });
+  window.addEventListener('pointercancel', () => { start = null; });
+  window.addEventListener('pointerup', (e) => {
+    if (start?.id !== e.pointerId) return;
+    const dx = e.clientX - start.x, dy = e.clientY - start.y;
+    start = null;
+    if (Math.abs(dx) < 48 || Math.abs(dx) <= Math.abs(dy) * 1.2 || !getSelection().isCollapsed) return;
+    suppressUntil = performance.now() + 500;
+    if ((dirty && !$('config').hidden) || saving || document.querySelector('dialog[open]')) return;
+    const tabs = [...document.querySelectorAll('nav a:not([hidden])')];
+    const at = tabs.findIndex((a) => a.hasAttribute('aria-current'));
+    if (at < 0 || tabs.length < 2) return;
+    location.hash = tabs[(at + (dx < 0 ? 1 : -1) + tabs.length) % tabs.length].hash;
+  });
+  // A swipe starting on a route row must never also activate that row.
+  document.addEventListener('click', (e) => {
+    if (e.detail && performance.now() < suppressUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+}
+swipeNavigation();
 window.addEventListener('hashchange', navigate);
 window.addEventListener('beforeunload', (e) => {
   if (dirty) {

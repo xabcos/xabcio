@@ -4,6 +4,7 @@ const fleet = (() => {
   let user,
     nodes = [],
     selected = '',
+    issuedKey = '',
     page,
     last = 0;
   const pages = {
@@ -11,7 +12,7 @@ const fleet = (() => {
     nodes: ['节点', '连接、版本和当前生效的路由'],
     certificates: ['证书', '这里显示已加载的证书。请在对应节点续期或移除。'],
     deployments: ['发布', '审核变更，查看发布结果或恢复上一份配置'],
-    keys: ['管理密钥', '为每个 Agent 单独授权，密钥原文只显示一次'],
+    keys: ['管理密钥', '为每个 Agent 单独授权，密钥仅在创建时可复制'],
     events: ['事件', '最近的授权和配置操作'],
   };
   const changes = {
@@ -299,29 +300,27 @@ const fleet = (() => {
     $('details').showModal();
   }
   function keyList(keys) {
+    // Older Controls include both revoked and expired grants.
+    const now = Date.now() / 1000;
+    const active = keys.filter((k) => k.revoked_at == null && (k.expires_at == null || k.expires_at > now));
     return table(
       ['密钥', '角色', '节点与域名', '有效期', ''],
-      keys.map((k) => {
-        const expired = k.expires_at && k.expires_at * 1000 <= Date.now();
-        return [
-          cell(k.name, compact(k.id)),
-          cell(k.role, k.role !== 'viewer' && policies[k.upstream_policy]),
-          cell(k.nodes.join(' · '), k.domains.join(', ')),
-          k.revoked_at ? '已撤销' : expired ? '已过期' : k.expires_at ? date(k.expires_at) : '长期有效',
-          k.revoked_at
-            ? '—'
-            : btn(
-                '撤销',
-                async () => {
-                  if (!(await ask('撤销密钥', '「' + k.name + '」将立即失去访问权限。', '撤销'))) return;
-                  await request('keys/' + k.id, null, 'DELETE');
-                  refresh(true);
-                },
-                'plain danger',
-              ),
-        ];
-      }),
-      '还没有管理密钥。为你的第一个 Agent 创建独立身份。',
+      active.map((k) => [
+        cell(k.name, compact(k.id)),
+        cell(k.role, k.role !== 'viewer' && policies[k.upstream_policy]),
+        cell(k.nodes.join(' · '), k.domains.join(', ')),
+        k.expires_at ? date(k.expires_at) : '长期有效',
+        btn(
+          '撤销',
+          async () => {
+            if (!(await ask('撤销密钥', '将立即删除「' + k.name + '」及关联会话。此操作无法撤回。', '撤销'))) return;
+            await request('keys/' + k.id, null, 'DELETE');
+            refresh(true);
+          },
+          'plain danger',
+        ),
+      ]),
+      '暂无有效密钥。为 Agent 创建独立身份。',
     );
   }
   function restrictions() {
@@ -340,7 +339,6 @@ const fleet = (() => {
     }[policy.value];
   }
   function create() {
-    $('copyKey').textContent = '复制';
     const form = $('keyForm');
     form.reset();
     $('restrictions').open = false;
@@ -378,18 +376,59 @@ const fleet = (() => {
       grant.upstream_policy = data.get('upstream_policy');
       if (grant.upstream_policy === 'exact') grant.targets = split(data.get('targets'));
     }
-    b.disabled = true;
+    $('createKey').disabled = b.disabled = true;
     try {
       const res = await request('keys', grant);
+      refresh(true);
+      if (!$('keyBox').open) {
+        if (owner()) note('「' + grant.name + '」已创建。窗口已关闭，如需复制请撤销后重新创建。');
+        return;
+      }
+      issuedKey = res.token;
       $('keyForm').hidden = true;
       $('issued').hidden = false;
-      $('secret').value = res.token;
-      refresh(true);
+      $('agentPrompt').value = agentPrompt();
+      $('copyAgent').focus();
     } catch (err) {
-      $('grantError').textContent = err.message;
+      if ($('keyBox').open) $('grantError').textContent = err.message;
+      else if (owner()) note('创建结果未确认，请先刷新密钥列表。');
     } finally {
-      b.disabled = false;
+      $('createKey').disabled = b.disabled = false;
     }
+  }
+  function agentPrompt(key = 'xio_••••••••') {
+    return `请帮我管理 XABCIO 流量网关。
+先阅读 ${$('agentGuide').href}
+再用以下请求确认授权范围。
+
+GET ${location.origin}/api/me
+Authorization: Bearer ${key}
+
+密钥仅限本站，勿写入回复、日志或代码。
+若未指定任务，请简述权限并等我指示。`;
+  }
+  async function copyKey(forAgent) {
+    const key = issuedKey;
+    if (!key) return;
+    const text = forAgent ? agentPrompt(key) : key;
+    const field = $('agentPrompt');
+    try {
+      await navigator.clipboard.writeText(text);
+      if (key !== issuedKey) return;
+      field.value = agentPrompt();
+      $('copyStatus').textContent = forAgent ? '已复制指令和密钥，粘贴后即可补充任务。' : '已复制密钥。';
+    } catch {
+      if (key !== issuedKey || !$('keyBox').open) return;
+      field.value = text;
+      field.focus();
+      field.select();
+      $('copyStatus').textContent = '浏览器未允许自动复制，请手动复制已选中的内容。';
+    }
+  }
+  function clearKey() {
+    issuedKey = '';
+    $('agentPrompt').value = '';
+    $('copyStatus').textContent = '';
   }
   function events(list) {
     const captions = {
@@ -417,13 +456,20 @@ const fleet = (() => {
     );
   }
 
+  const nav = document.querySelector('nav');
+  function revealTab() {
+    const tab = nav.querySelector('[aria-current]');
+    if (tab && nav.scrollWidth > nav.clientWidth)
+      nav.scrollLeft = tab.offsetLeft + (tab.offsetWidth - nav.clientWidth) / 2;
+  }
   function navigate() {
-    const link = [...document.querySelectorAll('nav a')].find((a) => a.hash === location.hash && !a.hidden);
+    const link = [...nav.children].find((a) => a.hash === location.hash && !a.hidden);
     page = link?.hash.slice(1) || (active() ? 'overview' : 'routes');
-    for (const a of document.querySelectorAll('nav a')) {
+    for (const a of nav.children) {
       if (a.hash === '#' + page) a.setAttribute('aria-current', 'page');
       else a.removeAttribute('aria-current');
     }
+    requestAnimationFrame(revealTab);
     const list = !!pages[page];
     $('routes').hidden = list || page === 'config';
     $('config').hidden = list || page !== 'config';
@@ -556,6 +602,7 @@ const fleet = (() => {
     }
   }
   function init() {
+    window.addEventListener('resize', revealTab);
     $('serviceSelect').onchange = (e) => {
       if (e.target.value) $('editForm').elements.targets.value = e.target.value;
       e.target.selectedIndex = 0;
@@ -579,18 +626,10 @@ const fleet = (() => {
     $('sync').onclick = () => refresh(true);
     $('createKey').onclick = create;
     $('closeKey').onclick = () => $('keyBox').close();
-    $('keyBox').onclose = () => {
-      $('secret').value = '';
-    };
+    $('keyBox').onclose = clearKey;
     $('keyForm').onsubmit = issue;
-    $('copyKey').onclick = async () => {
-      try {
-        await navigator.clipboard.writeText($('secret').value);
-        $('copyKey').textContent = '已复制';
-      } catch {
-        $('secret').select();
-      }
-    };
+    $('copyAgent').onclick = () => copyKey(true);
+    $('copyKey').onclick = () => copyKey(false);
   }
   function reset() {
     $('diagnostics').open = false;
@@ -600,7 +639,8 @@ const fleet = (() => {
     nodes = [];
     state = null;
     dirty = false;
-    for (const id of ['raw', 'secret']) $(id).value = '';
+    $('raw').value = '';
+    clearKey();
     for (const id of ['panel', 'diff', 'rows', 'peer', 'grants', 'serviceSelect']) $(id).replaceChildren();
     document.querySelectorAll('[data-fleet]').forEach((a) => (a.hidden = true));
     $('peer').hidden = true;

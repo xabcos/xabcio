@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "XABCIO",
-    "version": "0.3.2"
+    "version": "0.3.3"
   },
   "security": [
     {
@@ -689,7 +689,7 @@
     "/api/keys": {
       "get": {
         "operationId": "keys",
-        "summary": "Owner only. List grants.",
+        "summary": "Owner only. List up to 500 active grants, newest first.",
         "responses": {
           "200": {
             "description": "Success",
@@ -756,7 +756,8 @@
     "/api/keys/{id}": {
       "delete": {
         "operationId": "revokeKey",
-        "summary": "Owner only. Revoke access immediately.",
+        "summary": "Owner only. Delete a key and its sessions immediately.",
+        "description": "Returns the revoked grant once. Its audit event remains available. A missing or previously revoked key returns 404.",
         "parameters": [
           {
             "in": "path",

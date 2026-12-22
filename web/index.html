@@ -16,7 +16,7 @@
     <header>
       <div class="wrap nav">
         <a class="brand" href="#routes" aria-label="XABCIO"
-          ><img src="/mark.svg" width="34" height="34" alt="" />𝐗𝐀𝐁𝐂𝐈𝐎</a
+          ><img src="/mark.svg" width="34" height="34" alt="" /><span>𝐗𝐀𝐁𝐂𝐈𝐎</span></a
         >
         <nav aria-label="主导航">
           <a href="#overview" data-fleet hidden>概览</a>
@@ -33,6 +33,18 @@
           <span class="connection"
             ><b class="dot pending" id="liveDot"></b><span id="connection">正在连接</span></span
           >
+          <a
+            class="icon"
+            href="https://github.com/xabcos/xabcio"
+            aria-label="GitHub 仓库"
+            title="GitHub · xabcos/xabcio"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
+            </svg>
+          </a>
           <button class="icon" id="theme" title="切换主题" aria-label="切换主题"></button>
           <button class="icon" id="logout" title="退出管理" aria-label="退出管理" hidden>
             <i data-icon="logout"></i>
@@ -315,12 +327,23 @@
         <div class="tools"><button class="primary">创建密钥</button></div>
       </form>
       <form id="issued" method="dialog" hidden>
-        <h2>密钥已创建</h2>
-        <p>仅显示这一次，请存入安全的凭据管理器。</p>
-        <textarea id="secret" rows="4" readonly aria-label="新密钥"></textarea>
+        <div class="drawerHeader">
+          <h2>密钥已创建</h2>
+          <button class="plain">完成</button>
+        </div>
+        <p>复制会带上完整密钥，仅发给可信的 Agent。</p>
+        <textarea
+          id="agentPrompt"
+          rows="9"
+          readonly
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="给 Agent 的指令预览"
+        ></textarea>
+        <small id="copyStatus" role="status"></small>
         <div class="tools">
-          <button type="button" id="copyKey" class="outline">复制</button
-          ><button class="primary">完成</button>
+          <button type="button" id="copyKey" class="outline">仅复制密钥</button>
+          <button type="button" id="copyAgent" class="primary"><i data-icon="copy"></i>复制给 Agent</button>
         </div>
       </form>
     </dialog>

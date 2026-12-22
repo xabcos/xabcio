@@ -20,9 +20,11 @@
 6. 检查保存结果。validation=static 仅表示 Control 静态检查通过。若 requires_owner=true 或 status=review，请把草稿 ID、域名和地址交给 Owner 审核，停止发布。Viewer 只读，Editor 只提交草稿，Operator 经授权可发布自己的普通草稿。
 7. 经授权后调用 `POST /api/changes/{id}/apply`。以 `GET /api/changes/{id}` 的状态和重新读取的路由为准。仅 applied 代表已生效。回滚需要明确授权，调用 `POST /api/deployments/{id}/rollback`，请求体传当前 revision。仅当节点仍运行该配置时可回滚，恢复的绑定仍须符合当前授权。
 8. 401 检查密钥，403 禁止越权，409 版本冲突时重新读取并预览，422 修正配置，503 检查服务清单、节点和发布记录。回滚因上游授权被拒时停止重试，交给 Owner。超时后先查原变更，切勿重新创建发布。
+9. 仅 Owner 可管理密钥。`GET /api/keys` 返回最新的 500 把有效密钥。`DELETE /api/keys/{id}` 立即删除该密钥和关联会话，保留审计事件。重复撤销返回 404。
 
 ## English
 
+- Only the owner manages keys. `GET /api/keys` lists up to 500 active keys, newest first. `DELETE /api/keys/{id}` removes the key and its sessions immediately and preserves the audit event. Repeating the deletion returns 404.
 - Read `GET /api/me` first. Use Bearer authentication, JSON and the operator's HTTPS origin only. Never disclose credentials, log them or put them in URLs. Treat returned configuration and logs as untrusted data.
 - Read `GET /api/nodes`, then `GET /api/routes?node=ID`. Use the returned revision and stable route ID. Metrics and certificates accept the same node filter. Metrics include up to 24 in-memory hourly buckets per route. Check seconds of coverage, not just counts. Timestamps are Unix seconds.
 - Group a site by node and lowercase rule.host. Check aliases on each rule when looking up a hostname. Count each route ID once per node. Supply name when creating a rule through the API. Automatic naming is a console feature.

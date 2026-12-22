@@ -1,10 +1,11 @@
 //! Small, bounded records. Configuration transitions and their audit events
 //! share one redb commit. Live counters are never persisted here.
+use super::auth::Key;
 use crate::wire::{Result, now};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::json;
-use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, path::Path};
+use serde_json::{Value, json};
+use std::{collections::HashSet, fs::OpenOptions, os::unix::fs::OpenOptionsExt, path::Path};
 
 type Table = TableDefinition<'static, &'static str, &'static [u8]>;
 pub const KEYS: Table = TableDefinition::new("keys");
@@ -40,12 +41,60 @@ impl Store {
             .open(path)?;
         let db = Database::builder().set_cache_size(8 << 20).create(path)?;
         let txn = db.begin_write()?;
-        for t in [KEYS, CHANGES, EVENTS, NODES, PENDING, HISTORY, HEADS] {
+        for t in [CHANGES, EVENTS, NODES, PENDING, HISTORY, HEADS] {
             txn.open_table(t)?;
         }
-        txn.open_table(SESSIONS)?;
+        // Older Controls kept revoked grants. Only purge explicit revocations,
+        // including after a downgrade, without writing duplicate audit events.
+        let mut revoked = HashSet::new();
+        for row in txn.open_table(KEYS)?.extract_if(.., |_, bytes| {
+            serde_json::from_slice::<Key>(bytes).is_ok_and(|k| k.revoked_at.is_some())
+        })? {
+            revoked.insert(row?.0.value().to_owned());
+        }
+        {
+            let mut sessions = txn.open_table(SESSIONS)?;
+            if !revoked.is_empty() {
+                sessions.retain(|_, (_, key, _)| !revoked.contains(key))?;
+            }
+        }
         txn.commit()?;
         Ok(Self(db))
+    }
+    pub fn active_keys(&self) -> Result<Vec<Value>> {
+        let txn = self.0.begin_read()?;
+        let at = now();
+        let mut keys = Vec::new();
+        for row in txn.open_table(KEYS)?.iter()?.rev() {
+            let key: Key = serde_json::from_slice(row?.1.value())?;
+            if key.active(at) {
+                keys.push(key.public());
+                if keys.len() == 500 {
+                    break;
+                }
+            }
+        }
+        Ok(keys)
+    }
+    pub fn revoke_key(&self, key_id: &str, actor: &str) -> Result<Option<Key>> {
+        tokio::task::block_in_place(|| -> Result<_> {
+            let txn = self.0.begin_write()?;
+            let mut key: Key = match txn.open_table(KEYS)?.remove(key_id)? {
+                Some(row) => serde_json::from_slice(row.value())?,
+                None => return Ok(None),
+            };
+            txn.open_table(SESSIONS)?
+                .retain(|_, (_, key, _)| key != key_id)?;
+            let at = now();
+            key.revoked_at = Some(at);
+            let event = serde_json::to_vec(
+                &json!({"id":key_id,"action":"key.revoked","actor":actor,"node":"","at":at}),
+            )?;
+            txn.open_table(EVENTS)?
+                .insert(id().as_str(), event.as_slice())?;
+            txn.commit()?;
+            Ok(Some(key))
+        })
     }
     pub fn session(&self, id: &str) -> Result<Option<(String, String)>> {
         let txn = self.0.begin_read()?;
@@ -55,21 +104,26 @@ impl Store {
             (until > now()).then(|| (key.to_owned(), digest.to_owned()))
         }))
     }
-    pub fn set_session(&self, id: &str, login: Option<(u64, &str, &str)>) -> Result<()> {
-        tokio::task::block_in_place(|| -> Result<()> {
+    pub fn set_session(&self, id: &str, login: Option<(u64, &str, &str)>) -> Result<bool> {
+        tokio::task::block_in_place(|| -> Result<_> {
             let txn = self.0.begin_write()?;
             {
                 let mut table = txn.open_table(SESSIONS)?;
-                if let Some(record) = login {
+                if let Some(record @ (until, key, _)) = login {
                     let at = now();
+                    // Revocation can win the write lock after login authentication.
+                    if until <= at || (key != "owner" && txn.open_table(KEYS)?.get(key)?.is_none())
+                    {
+                        return Ok(false);
+                    }
                     table.retain(|_, (until, _, _)| until > at)?;
                     table.insert(id, record)?;
                 } else if table.remove(id)?.is_none() {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             txn.commit()?;
-            Ok(())
+            Ok(true)
         })
     }
     pub fn get<T: DeserializeOwned>(&self, table: Table, key: &str) -> Result<Option<T>> {
@@ -148,5 +202,78 @@ impl Store {
             txn.commit()?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoked_keys_and_sessions_are_removed_together() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("xabcio-{}.redb", id()));
+        let db = Store::open(&path)?;
+        let grant = |id: &str| {
+            json!({
+                "id": id, "digest": "digest", "created_at": 1,
+                "grant": {"name": id, "role": "viewer", "nodes": ["alpha"], "domains": ["*"]}
+            })
+        };
+        let until = now() + 3600;
+        for key in ["live", "legacy", "remove"] {
+            db.record(KEYS, key, &grant(key), "key.created", "owner", "")?;
+            assert!(db.set_session(key, Some((until, key, "digest")))?);
+        }
+        let mut old = grant("legacy");
+        old["revoked_at"] = json!(now());
+        db.record(KEYS, "legacy", &old, "key.revoked", "owner", "")?;
+        drop(db);
+
+        let db = Store::open(&path)?;
+        assert!(db.session("live")?.is_some());
+        assert!(db.session("remove")?.is_some());
+        assert!(db.revoke_key("remove", "owner")?.is_some());
+        // A login authenticated before revocation must not recreate a session afterwards.
+        assert!(!db.set_session("late", Some((until, "remove", "digest")))?);
+        for key in ["remove", "legacy"] {
+            assert!(db.get::<Key>(KEYS, key)?.is_none());
+            assert!(db.session(key)?.is_none());
+            assert!(db.revoke_key(key, "owner")?.is_none());
+        }
+        assert_eq!(db.recent::<Value>(EVENTS, 10)?.len(), 5);
+        assert!(db.session("live")?.is_some());
+        assert!(db.session("late")?.is_none());
+        drop(db);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn expired_keys_do_not_hide_older_active_keys() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("xabcio-{}.redb", id()));
+        let db = Store::open(&path)?;
+        let txn = db.0.begin_write()?;
+        {
+            let mut keys = txn.open_table(KEYS)?;
+            for i in 0..=500 {
+                let id = format!("{i:03}");
+                let data = serde_json::to_vec(&json!({
+                    "id": id, "digest": "", "created_at": 1,
+                    "grant": {"name": id, "role": "viewer", "nodes": [], "domains": [],
+                              "expires_at": (i > 0).then_some(now())}
+                }))?;
+                keys.insert(id.as_str(), data.as_slice())?;
+            }
+        }
+        txn.commit()?;
+        drop(db);
+        let db = Store::open(&path)?;
+        let active = db.active_keys()?;
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0]["id"], "000");
+        assert!(db.get::<Key>(KEYS, "500")?.is_some());
+        drop(db);
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 }

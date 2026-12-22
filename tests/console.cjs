@@ -27,16 +27,121 @@ const fs = require('node:fs');
   }
   async function go(hash) {
     await page.locator('nav a[href="#' + hash + '"]').click();
+    await page.locator('nav a[href="#' + hash + '"][aria-current]').waitFor();
     await page
       .locator(['routes', 'config'].includes(hash) ? '#' + hash : '#panel > *')
       .first()
       .waitFor();
     await fit();
   }
+  async function mobileNavigation() {
+    const input = await context.newCDPSession(page);
+    const strip = page.locator('nav');
+    const current = (tab) => page.locator('nav [href="#' + tab + '"][aria-current]').waitFor();
+    const swipe = async (x, y, dx, dy = 0) => {
+      for (let i = 0; i <= 6; i++) {
+        await input.send('Input.dispatchTouchEvent', {
+          type: i ? 'touchMove' : 'touchStart',
+          touchPoints: [{ x: x + dx * i / 6, y: y + dy * i / 6 }],
+        });
+      }
+      await input.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    };
+    await page.setViewportSize({ width: 375, height: 780 });
+    await input.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+    await current('overview');
+    const box = await strip.boundingBox();
+    assert(box.y < 10 && box.height <= 60);
+    await swipe(box.x + box.width - 12, box.y + box.height / 2, 24 - box.width);
+    await page.waitForFunction(() => document.querySelector('nav').scrollLeft > 0);
+    await current('overview');
+    await swipe(270, 215, -150);
+    await current('nodes');
+    await swipe(270, 215, -150);
+    await current('routes');
+    await page.locator('#rows .row').first().waitFor();
+    const row = await page.locator('#rows .row').first().boundingBox();
+    await swipe(90, row.y + row.height / 2, 165);
+    await current('nodes');
+    assert(!(await page.isVisible('#drawer')));
+    await swipe(90, 215, 150);
+    await current('overview');
+    await swipe(90, 215, 150);
+    await current('config');
+    await page.waitForFunction(() => {
+      const nav = document.querySelector('nav').getBoundingClientRect();
+      const tab = document.querySelector('nav [aria-current]').getBoundingClientRect();
+      return tab.left >= nav.left - 1 && tab.right <= nav.right + 1;
+    });
+    await page.waitForSelector('#raw');
+    const area = await page.locator('#raw').boundingBox();
+    await swipe(265, area.y + 50, -165);
+    await page.waitForFunction(() => document.getElementById('raw').scrollLeft > 0);
+    await current('config');
+    const draft = (await page.inputValue('#raw')) + '\n# mobile draft';
+    await page.fill('#raw', draft);
+    const heading = await page.locator('#config h1').boundingBox();
+    await swipe(240, heading.y + heading.height / 2, -150);
+    assert.equal(new URL(page.url()).hash, '#config');
+    await go('overview');
+    await swipe(270, 215, -150);
+    await current('nodes');
+    await go('config');
+    assert.equal(await page.inputValue('#raw'), draft);
+    await page.click('#discard');
+    await page.click('#confirmOk');
+    await swipe(240, heading.y + heading.height / 2, -150);
+    await current('overview');
+    await page.selectOption('#peer', '');
+    await page.waitForFunction(() => document.querySelectorAll('#panel tbody tr').length === 3);
+    await input.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await input.detach();
+    await page.setViewportSize({ width: 1360, height: 850 });
+    console.log('browser · single-row nav, tab scroll, content swipes, route rows, editor and draft retention · OK');
+  }
   async function shot(id, area = page) {
     if (process.env.SCREENSHOTS) {
       await area.screenshot({ path: process.env.SCREENSHOTS + '/' + id + '.png', animations: 'disabled' });
     }
+  }
+  async function copyForAgent(key) {
+    const field = page.locator('#agentPrompt');
+    const preview = await field.inputValue();
+    assert(preview.includes(url + 'llms.txt') && preview.includes('GET ' + url + 'api/me'));
+    assert(!preview.includes(key) && !preview.includes(token));
+    await shot('agent', page.locator('#keyBox'));
+    await page.setViewportSize({ width: 375, height: 812 });
+    await fit();
+    await shot('agent-mobile', page.locator('#keyBox'));
+    await page.setViewportSize({ width: 1360, height: 850 });
+    // Keep even disposable test credentials off the system clipboard.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async (text) => (window.copied = text) },
+      });
+    });
+    await page.click('#copyAgent');
+    const prompt = await page.evaluate(() => window.copied);
+    assert(prompt.includes('Authorization: Bearer ' + key) && prompt.split(key).length === 2);
+    assert(prompt.includes(url + 'llms.txt') && prompt.includes('GET ' + url + 'api/me'));
+    assert(!prompt.includes(token) && !prompt.includes('#keys'));
+    await page.click('#copyKey');
+    assert((await page.evaluate(() => window.copied)) === key);
+    assert((await field.inputValue()) === preview);
+    await page.evaluate(() => {
+      delete window.copied;
+      navigator.clipboard.writeText = async () => { throw new Error('denied'); };
+    });
+    for (const [button, text] of [['#copyKey', key], ['#copyAgent', prompt]]) {
+      await page.click(button);
+      const selected = await field.evaluate((f) => f.value.slice(f.selectionStart, f.selectionEnd));
+      assert(selected === text);
+    }
+    await page.evaluate(() => delete navigator.clipboard);
+    await page.click('#issued .plain');
+    await page.waitForFunction(() => !document.getElementById('agentPrompt').value);
+    assert(!(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).includes(key));
   }
   async function rollbackLatest() {
     await go('deployments');
@@ -147,7 +252,13 @@ const fs = require('node:fs');
     await openBrowser();
     await page.waitForSelector('#panel tbody tr');
     assert(!(await page.isVisible('#auth')));
+    const github = page.getByRole('link', { name: 'GitHub 仓库' });
+    assert.equal(await github.getAttribute('href'), 'https://github.com/xabcos/xabcio');
+    assert.equal(await github.getAttribute('target'), '_blank');
+    assert((await github.getAttribute('rel')).includes('noopener'));
+    assert(await github.evaluate((el) => el.nextElementSibling.id === 'theme'));
     assert.equal(await page.locator('#panel tbody tr').count(), 3);
+    await mobileNavigation();
     await shot('overview');
     if (process.env.SCREENSHOTS) {
       await page.click('#theme');
@@ -188,11 +299,12 @@ const fs = require('node:fs');
     await page.selectOption(policy, 'existing');
     assert(!(await page.isVisible('#exactTargets')));
     await page.selectOption(policy, 'smart');
+    const created = page.waitForResponse((r) => r.url() === url + 'api/keys' && r.request().method() === 'POST');
     await page.click('#keyForm .primary');
-    await page.waitForSelector('#secret');
-    const operator = await page.inputValue('#secret');
+    await page.waitForSelector('#agentPrompt');
+    const { token: operator } = await (await created).json();
     assert(operator.startsWith('xio_'));
-    await page.click('#issued .primary');
+    await copyForAgent(operator);
     await page.locator('#panel').getByText('智能授权').waitFor();
     await page.click('#logout');
     await page.waitForSelector('#remember');
@@ -248,8 +360,10 @@ const fs = require('node:fs');
     await go('keys');
     await page.getByRole('button', { name: '撤销' }).click();
     await page.click('#confirmOk');
-    await page.locator('#panel').getByText('已撤销').waitFor();
+    await page.locator('#panel').getByText(/暂无有效密钥/).waitFor();
+    assert.equal(await page.locator('#panel').getByText('Browser QA').count(), 0);
     await go('events');
+    await page.locator('#panel').getByText('撤销密钥').waitFor();
     await go('routes');
     await page.click('#diagnostics summary');
     await page.locator('#breakdown td[data-label="上游 429"]', { hasText: /^1$/ }).waitFor();
@@ -376,7 +490,7 @@ const fs = require('node:fs');
       await page.locator('.error:visible').allTextContents(),
       await page.locator('#toast').textContent(),
     );
-    if (!(await page.isVisible('#secret'))) await shot('failure');
+    if (!(await page.isVisible('#agentPrompt'))) await shot('failure');
     throw e;
   } finally {
     await context?.close();

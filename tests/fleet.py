@@ -104,7 +104,7 @@ name="{name} API"
 host="api.{name}.example"
 path="/"
 targets=["127.0.0.1:{self.up.server_port}"]
-timeout_secs=33 # keep comment
+timeout_secs=33 # keep comment across edits and allow horizontal scrolling on a small screen
 [[routes]]
 name="public"
 host="outside.test"
@@ -387,10 +387,13 @@ policy.status=204
                 h["Origin"] = origin
             api("/api/session", method="DELETE", key="", headers=h, status=403)
         assert api("/api/me", key="", headers=owner_web)["role"] == "owner"
-        short = mint("viewer", expires_at=int(time.time()) + 3)["token"]
+        temporary = mint("viewer", expires_at=int(time.time()) + 3)
+        short = temporary["token"]
         brief = self.login(short, expires=3)
         assert api("/api/me", key="", headers=brief)["role"] == "viewer"
         eventually(lambda: api("/api/me", key="", headers=brief, status=None) == 401, 6)
+        listed = {row["id"] for row in api("/api/keys")}
+        assert temporary["key"]["id"] not in listed and k["key"]["id"] in listed
         print("session scope · same-origin checks · expiry", flush=True)
         api("/api/keys", key=editor, status=403)
         api("/api/events", key=editor, status=403)
@@ -501,10 +504,15 @@ policy.status=204
         )
         assert len(rows) == 2
         assert len(operator_edit(route_id=rows[1]["id"], delete=True)) == 1
-        api("/api/keys/" + k["key"]["id"], method="DELETE")
+        key_id = k["key"]["id"]
+        removed = api("/api/keys/" + key_id, method="DELETE")
+        assert removed["id"] == key_id and removed["revoked_at"] and "digest" not in removed
+        assert key_id not in {row["id"] for row in api("/api/keys")}
+        api("/api/keys/" + key_id, method="DELETE", status=404)
         api("/api/me", key=editor, status=401)
         api("/api/me", key="", headers=editor_web, status=401)
-        assert any(e["action"] == "key.revoked" for e in api("/api/events"))
+        assert api("/api/me", key="", headers=owner_web)["role"] == "owner"
+        assert sum(e["action"] == "key.revoked" and e["id"] == key_id for e in api("/api/events")) == 1
         print("operator lifecycle · revocation and audit · OK", flush=True)
         # An Owner can change just the log mode, with a visible diff and rollback.
         src = api("/api/state?node=gamma")
