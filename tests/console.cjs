@@ -257,6 +257,8 @@ const fs = require('node:fs');
     assert.equal(await github.getAttribute('target'), '_blank');
     assert((await github.getAttribute('rel')).includes('noopener'));
     assert(await github.evaluate((el) => el.nextElementSibling.id === 'theme'));
+    const mark = github.locator('svg path');
+    assert(await mark.evaluate((path) => path.getTotalLength() > 0 && getComputedStyle(path).fill === 'none'));
     assert.equal(await page.locator('#panel tbody tr').count(), 3);
     await mobileNavigation();
     await shot('overview');
