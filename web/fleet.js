@@ -1,0 +1,560 @@
+'use strict';
+// Both the console and external agents use the same versioned changes and grants.
+const fleet = (() => {
+  let user,
+    nodes = [],
+    selected = '',
+    page,
+    last = 0;
+  const pages = {
+    overview: ['网关概览', '所有在线节点的实时流量与运行状态'],
+    nodes: ['节点', '连接、版本和当前生效的路由'],
+    certificates: ['证书', '这里显示已加载的证书。请在对应节点续期或移除。'],
+    deployments: ['发布', '审核变更，查看发布结果或恢复上一份配置'],
+    keys: ['管理密钥', '为每个 Agent 单独授权，密钥原文只显示一次'],
+    events: ['事件', '最近的授权和配置操作'],
+  };
+  const changes = {
+    applied: ['已生效', 'up'],
+    applying: ['等待回执', 'pending'],
+    cancelled: ['已取消', 'local'],
+    draft: ['待审核', 'pending'],
+    failed: ['发布失败', 'down'],
+    conflict: ['版本冲突', 'down'],
+  };
+  const status = (name) => changes[name] ?? [name, 'down'];
+  const connection = (n) => (n.online ? badge('在线', 'up') : badge('离线', 'down'));
+  const date = (t) => (t ? new Date(t * 1000).toLocaleString('zh-CN', { hour12: false }) : '—');
+  const label = (id) => nodes.find((n) => n.id === id)?.name || id;
+  const compact = (id) => (id === 'owner' ? 'Owner' : id?.slice(-8) || '—');
+  const split = (s) =>
+    s
+      .trim()
+      .split(/[\s,，]+/)
+      .filter(Boolean);
+  const scoped = (path) => (selected ? path + '?node=' + selected : path);
+  const owner = () => user?.role === 'owner';
+  const active = () => user?.mode === 'control';
+  const canPublish = () => owner() || user?.role === 'operator';
+  function btn(text, fn, style = 'outline') {
+    const b = node('button', style, text);
+    b.type = 'button';
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await fn();
+      } catch (e) {
+        if ($('details').open) $('detailError').textContent = e.message;
+        else note(e.message);
+      } finally {
+        b.disabled = false;
+      }
+    };
+    return b;
+  }
+  function cell(title, detail) {
+    const c = node('div', 'pairCell', title);
+    if (detail) c.append(node('small', '', detail));
+    return c;
+  }
+  function table(labels, rows, empty) {
+    const box = node('div', 'table report');
+    if (!rows.length) {
+      box.append(node('div', 'quiet', empty));
+      return box;
+    }
+    const t = node('table'),
+      header = t.createTHead().insertRow();
+    for (const title of labels) header.append(node('th', '', title));
+    const body = t.createTBody();
+    for (const row of rows) {
+      const r = body.insertRow();
+      row.forEach((v, i) => {
+        const c = r.insertCell();
+        c.dataset.label = labels[i];
+        c.append(v instanceof Node ? v : String(v ?? '—'));
+      });
+    }
+    box.append(t);
+    return box;
+  }
+  function diagnostics(routes) {
+    const box = $('diagnostics');
+    box.hidden = !routes.length || routes.some((r) => !r.diagnostics);
+    if (box.hidden) {
+      $('signals').textContent = '';
+      $('breakdown').replaceChildren();
+      return;
+    }
+    let streams = 0,
+      limited = 0,
+      missing = 0;
+    const rows = [];
+    for (const r of routes) {
+      const d = r.diagnostics;
+      streams += d.streams;
+      limited += d.upstream_429 + d.gateway_429;
+      missing += d.no_response;
+      if (!box.open) continue;
+      const values = [
+        r.active, d.streams, d.upstream_429, d.gateway_429, d.upstream_5xx, d.gateway_5xx, d.no_response,
+      ];
+      if (values.some(Boolean)) rows.push([cell(r.name, r.host + r.path), ...values.map(fmt)]);
+    }
+    $('signals').textContent =
+      '流式连接 ' + fmt(streams) + '　·　429 响应 ' + fmt(limited) + '　·　无状态码 ' + fmt(missing);
+    if (box.open) {
+      $('breakdown').replaceChildren(
+        table(
+          ['路由', '处理中', '流式连接', '上游 429', '网关 429', '上游 5xx', '网关 5xx', '无状态码'],
+          rows,
+          '当前没有在途请求，也没有记录到 429、5xx 或缺少状态码的请求',
+        ),
+      );
+    }
+  }
+  function pick(id) {
+    if (dirty && selected !== id) {
+      $('peer').value = selected;
+      note('请先保存或放弃 TOML 草稿');
+      return false;
+    }
+    if (selected !== id) {
+      state = null;
+      selected = id;
+      samples = [];
+      $('raw').value = '';
+      $('rows').replaceChildren();
+      $('peer').value = id;
+    }
+    last = 0;
+    return true;
+  }
+  function showNodes(items) {
+    return table(
+      ['节点', '连接', '路由', '累计请求', '处理中', '5xx', ''],
+      items.map((n) => [
+        cell(n.name, n.id),
+        connection(n),
+        n.routes,
+        n.online ? fmt(n.requests) : '—',
+        n.active,
+        n.failures,
+        n.online
+          ? btn(
+              '查看路由',
+              () => {
+                if (pick(n.id)) location.hash = 'routes';
+              },
+              'plain',
+            )
+          : cell('已断开'),
+      ]),
+      '暂无已登记的节点',
+    );
+  }
+  function inventory() {
+    return table(
+      ['节点', '连接', '程序版本', '工作线程', '运行时间', '生效版本'],
+      nodes.map((n) => {
+        const rev = n.revision || n.last_report?.revision;
+        return [
+          cell(n.name, n.id),
+          connection(n),
+          n.build || n.last_report?.build || '—',
+          n.workers,
+          n.online ? uptime(n.uptime) : '—',
+          rev ? cell((n.online ? '当前' : '上次') + ' · ' + rev.slice(-9), '') : '—',
+        ];
+      }),
+      '暂无已登记的节点',
+    );
+  }
+  function overview(items) {
+    const online = items.filter((n) => n.online);
+    const totals = (key) => fmt(online.reduce((v, n) => v + n[key], 0));
+    const metrics = node('div', 'metrics totals');
+    for (const [t, v] of [
+      ['在线节点', online.length + ' / ' + items.length],
+      ['路由', totals('routes')],
+      ['累计请求', totals('requests')],
+      ['处理中', totals('active')],
+      ['5xx 响应', totals('failures')],
+    ]) {
+      const m = node('div');
+      m.append(node('span', '', t), node('strong', '', v));
+      metrics.append(m);
+    }
+    const label = node('div', 'toolbar');
+    label.append(node('h2', '', '节点运行情况'));
+    return [metrics, label, showNodes(items)];
+  }
+  function validity(expires) {
+    const remaining = expires * 1000 - Date.now();
+    if (remaining <= 0) return badge('已过期', 'down');
+    const days = Math.floor(remaining / 86400000);
+    return badge(days ? days + ' 天' : '不足 1 天', days < 30 ? 'pending' : 'up');
+  }
+  async function certificates(items) {
+    const lists = await Promise.all(
+      items.map(async (n) => {
+        if (!n.online) return [[n.name, connection(n), '—', '—']];
+        const certs = await request('certificates?node=' + n.id);
+        return certs
+          .sort((a, b) => a.expires_at - b.expires_at)
+          .map((c) => [
+            cell(c.host, n.name),
+            c.admin ? '管理入口' : c.mtls ? '双向 TLS' : 'HTTPS',
+            date(c.expires_at),
+            validity(c.expires_at),
+          ]);
+      }),
+    );
+    return table(['域名', '用途', '到期时间', '剩余有效期'], lists.flat(), '未加载 TLS 证书');
+  }
+  function history(items) {
+    return table(
+      ['变更', '节点', '提交者', '更新时间', '状态', ''],
+      items.map((c) => [
+        cell(c.rollback_of ? '回滚' : '配置发布', compact(c.id)),
+        label(c.node),
+        compact(c.author),
+        date(c.updated_at),
+        badge(...status(c.status)),
+        btn(c.status === 'draft' ? '审核' : '详情', () => details(c.id)),
+      ]),
+      '暂无变更。提交路由或配置后，发布记录会显示在这里。',
+    );
+  }
+  async function details(id) {
+    const c = await request('changes/' + id);
+    $('changeTitle').textContent = label(c.node) + ' · ' + status(c.status)[0];
+    $('changeInfo').textContent =
+      '提交者 ' + compact(c.author) + '　执行者 ' + compact(c.operator) + '　' + date(c.updated_at);
+    $('detailError').textContent = c.reason || '';
+    const diff = $('diff'),
+      tools = $('changeTools');
+    diff.replaceChildren();
+    if (!c.diff.length) diff.append(node('p', '', '仅配置文本或路由顺序有变化'));
+    for (const r of c.diff) {
+      const block = node('section'),
+        a = r.before || {},
+        b = r.after || {};
+      block.append(node('h3', '', b.name || a.name || '网关'));
+      for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        if (k === 'id' || JSON.stringify(a[k]) === JSON.stringify(b[k])) continue;
+        block.append(node('small', '', k));
+        for (const [v, kind, mark] of [
+          [a[k], 'removed', '− '],
+          [b[k], 'added', '+ '],
+        ]) {
+          if (v !== undefined) block.append(node('pre', kind, mark + JSON.stringify(v, null, 2)));
+        }
+      }
+      diff.append(block);
+    }
+    const close = () => $('details').close();
+    const act = async (action) => {
+      if (action === 'cancel') await request('changes/' + id, null, 'DELETE');
+      if (action === 'apply') await request('changes/' + id + '/apply', {});
+      if (action === 'rollback') {
+        const s = await request('metrics?node=' + c.node);
+        if (!(await ask('回滚配置', '恢复本次发布之前的配置，并创建新的发布记录。', '确认回滚'))) return;
+        await request('deployments/' + id + '/rollback', { revision: s.revision });
+      }
+      close();
+      note(action === 'cancel' ? '已取消草稿' : '配置已生效');
+      refresh(true);
+    };
+    tools.replaceChildren(btn('关闭', close, 'plain'));
+    if (c.status === 'draft') {
+      tools.append(btn('取消草稿', () => act('cancel')));
+      if (canPublish()) tools.append(btn('确认发布', () => act('apply'), 'primary'));
+    }
+    if (c.status === 'applied' && canPublish()) tools.append(btn('回滚此发布', () => act('rollback')));
+    $('details').showModal();
+  }
+  function keyList(keys) {
+    return table(
+      ['密钥', '角色', '节点与域名', '有效期', ''],
+      keys.map((k) => {
+        const expired = k.expires_at && k.expires_at * 1000 <= Date.now();
+        return [
+          cell(k.name, compact(k.id)),
+          k.role,
+          cell(k.nodes.join(' · '), k.domains.join(', ')),
+          k.revoked_at ? '已撤销' : expired ? '已过期' : k.expires_at ? date(k.expires_at) : '长期有效',
+          k.revoked_at
+            ? '—'
+            : btn(
+                '撤销',
+                async () => {
+                  if (!(await ask('撤销密钥', '「' + k.name + '」将立即失去访问权限。', '撤销'))) return;
+                  await request('keys/' + k.id, null, 'DELETE');
+                  refresh(true);
+                },
+                'plain danger',
+              ),
+        ];
+      }),
+      '还没有管理密钥。为你的第一个 Agent 创建独立身份。',
+    );
+  }
+  function create() {
+    $('copyKey').textContent = '复制';
+    const form = $('keyForm');
+    form.reset();
+    form.hidden = false;
+    $('issued').hidden = true;
+    $('grantError').textContent = '';
+    $('grants').replaceChildren(
+      ...nodes.map((n) => {
+        const input = node('input');
+        input.type = 'checkbox';
+        input.name = 'nodes';
+        input.value = n.id;
+        input.checked = n.id === selected || nodes.length === 1;
+        const l = node('label');
+        l.append(input, n.name);
+        return l;
+      }),
+    );
+    $('keyBox').showModal();
+  }
+  async function issue(e) {
+    e.preventDefault();
+    const data = new FormData(e.target),
+      b = e.submitter,
+      days = Number(data.get('days'));
+    const grant = {
+      name: data.get('name').trim(),
+      role: data.get('role'),
+      nodes: data.getAll('nodes'),
+      expires_at: days ? Math.floor(Date.now() / 1000) + days * 86400 : null,
+    };
+    for (const f of ['domains', 'targets', 'ips']) grant[f] = split(data.get(f));
+    b.disabled = true;
+    try {
+      const res = await request('keys', grant);
+      $('keyForm').hidden = true;
+      $('issued').hidden = false;
+      $('secret').value = res.token;
+      refresh(true);
+    } catch (err) {
+      $('grantError').textContent = err.message;
+    } finally {
+      b.disabled = false;
+    }
+  }
+  function events(list) {
+    const captions = {
+      'key.created': '创建密钥',
+      'key.revoked': '撤销密钥',
+      'node.reload': '重载配置',
+      'change.draft': '提交草稿',
+      'change.cancelled': '取消草稿',
+      'change.applying': '开始发布',
+      'change.applied': '发布生效',
+      'change.failed': '发布失败',
+      'change.conflict': '版本冲突',
+    };
+    return table(
+      ['时间', '操作', '执行者', '节点', '对象 ID'],
+      list.map((e) => [
+        date(e.at),
+        captions[e.action] || e.action,
+        compact(e.actor),
+        label(e.node) || '—',
+        compact(e.id),
+      ]),
+      '暂无操作记录',
+    );
+  }
+
+  function navigate() {
+    const link = [...document.querySelectorAll('nav a')].find((a) => a.hash === location.hash && !a.hidden);
+    page = link?.hash.slice(1) || (active() ? 'overview' : 'routes');
+    for (const a of document.querySelectorAll('nav a')) {
+      if (a.hash === '#' + page) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
+    }
+    const list = !!pages[page];
+    $('routes').hidden = list || page === 'config';
+    $('config').hidden = list || page !== 'config';
+    $('fleet').hidden = !list;
+    if (!active()) return;
+    const global = ['keys', 'nodes', 'events'].includes(page);
+    $('peer').hidden = global;
+    $('peer').options[0].disabled = !list;
+    if (!selected && !list) pick((nodes.find((n) => n.online) || nodes[0])?.id || '');
+    $('peer').value = selected;
+    if (list) {
+      [$('pageTitle').textContent, $('caption').textContent] = pages[page];
+      $('createKey').hidden = page !== 'keys';
+      $('agentGuide').hidden = page !== 'keys';
+      $('panel').replaceChildren();
+    }
+    last = 0;
+  }
+  async function ready(force) {
+    const initial = !user;
+    if (initial) {
+      user = await request('me');
+      if (active()) {
+        nodes = await request('nodes');
+        if (nodes.length === 1) selected = nodes[0].id;
+        $('peer').replaceChildren(new Option('全部节点', ''), ...nodes.map((n) => new Option(n.name, n.id)));
+        document.body.classList.add('managed');
+        document
+          .querySelectorAll('[data-fleet]')
+          .forEach((a) => (a.hidden = a.dataset.fleet === 'owner' && !owner()));
+        $('configLink').hidden = !owner();
+        $('new').hidden = user.role === 'viewer';
+        $('routesLink').textContent = '路由';
+        $('configLink').textContent = '配置';
+        $('footer').textContent = '𝐗𝐀𝐁𝐂𝐈𝐎 · Control';
+        document.querySelector('.brand').href = '#overview';
+        main.hidden = false;
+        $('logout').hidden = false;
+        if ($('auth').open) $('auth').close();
+        navigate();
+      }
+    }
+    if (!active()) return true;
+    if (!pages[page]) {
+      if (!selected) {
+        location.hash = 'nodes';
+        return false;
+      }
+      return true;
+    }
+    const at = page,
+      filter = selected;
+    if (!force && Date.now() - last < (['overview', 'nodes'].includes(at) ? 1900 : 9500)) return false;
+    if (!initial) nodes = await request('nodes');
+    const items = nodes.filter((n) => !filter || filter === n.id);
+    let out;
+    switch (at) {
+      case 'overview':
+        out = overview(items);
+        break;
+      case 'nodes':
+        out = [inventory()];
+        break;
+      case 'keys':
+        out = [keyList(await request('keys'))];
+        break;
+      case 'events':
+        out = [events(await request('events'))];
+        break;
+      case 'certificates':
+        out = [await certificates(items)];
+        break;
+      case 'deployments':
+        out = [history(await request(scoped('changes')))];
+        break;
+    }
+    if (page === at && selected === filter && user) {
+      $('caption').textContent =
+        at === 'overview' && selected ? label(selected) + ' 的实时流量与运行状态' : pages[at][1];
+      $('panel').replaceChildren(...out);
+      $('footer').textContent = '𝐗𝐀𝐁𝐂𝐈𝐎 · Control';
+      connected(true);
+      last = Date.now();
+    }
+    return false;
+  }
+  async function edit(path, args) {
+    if (path === 'reload') return request(scoped('reload'), args);
+    if (path === 'rollback') {
+      if (!state.deployment) throw new Error('没有可恢复的版本');
+      await request('deployments/' + state.deployment + '/rollback', args);
+    } else {
+      const p = { node: selected, revision: args.revision };
+      if (args.edit) {
+        const { index, rule } = args.edit;
+        if (index != null) p.route_id = state.routes[index].id;
+        if (rule) p.rule = rule;
+        else p.delete = true;
+      } else p.source = args.source;
+      if (path === 'validate') return request('changes', { ...p, dry_run: true });
+      const d = await request('changes', p);
+      if (!canPublish()) {
+        note('草稿已提交，等待 Owner 审核');
+        location.hash = 'deployments';
+        return;
+      }
+      await request('changes/' + d.id + '/apply', {});
+    }
+    return request(scoped('state'));
+  }
+  function init() {
+    $('diagnostics').ontoggle = () => {
+      if (state) diagnostics(state.routes);
+    };
+    $('peer').onchange = () => {
+      if (!pick($('peer').value)) return;
+      if (!pages[page]) {
+        $('routes').hidden = true;
+        $('config').hidden = true;
+        location.hash = 'routes';
+      }
+      refresh(true);
+    };
+    $('sync').onclick = () => refresh(true);
+    $('createKey').onclick = create;
+    $('closeKey').onclick = () => $('keyBox').close();
+    $('keyBox').onclose = () => {
+      $('secret').value = '';
+    };
+    $('keyForm').onsubmit = issue;
+    $('copyKey').onclick = async () => {
+      try {
+        await navigator.clipboard.writeText($('secret').value);
+        $('copyKey').textContent = '已复制';
+      } catch {
+        $('secret').select();
+      }
+    };
+  }
+  function reset() {
+    $('diagnostics').open = false;
+    diagnostics([]);
+    user = null;
+    selected = '';
+    nodes = [];
+    state = null;
+    dirty = false;
+    for (const id of ['raw', 'secret']) $(id).value = '';
+    for (const id of ['panel', 'diff', 'rows', 'peer', 'grants']) $(id).replaceChildren();
+    document.querySelectorAll('[data-fleet]').forEach((a) => (a.hidden = true));
+    $('peer').hidden = true;
+  }
+  return {
+    init,
+    diagnostics,
+    reset,
+    navigate,
+    ready,
+    scoped,
+    edit,
+    get active() {
+      return active();
+    },
+    get owner() {
+      return owner();
+    },
+    get readOnly() {
+      return user?.role === 'viewer';
+    },
+    get editor() {
+      return user?.role === 'editor';
+    },
+    get selected() {
+      return selected;
+    },
+    get page() {
+      return page;
+    },
+  };
+})();

@@ -1,0 +1,9 @@
+[gateway]
+listen = "127.0.0.1:28182"
+admin = "127.0.0.1:29081"
+threads = 4
+[[routes]]
+name = "bench"
+host = "api.example.com"
+path = "/"
+targets = ["127.0.0.1:28443"]

@@ -1,0 +1,32 @@
+[gateway]
+listen = "127.0.0.1:8180"
+admin = "127.0.0.1:9080"
+threads = 0                 # 0 根据可用 CPU 自动选择
+access_log = "errors"       # 错误与限流，排障时可切换为 "all"，用 "off" 关闭
+# https = "127.0.0.1:8443"
+# [[gateway.tls]]
+# host = "api.example.com"
+# cert = "certs/fullchain.pem"
+# key = "certs/privkey.pem"
+
+# 域名不含端口。将 targets 改为本机或内网的上游地址。
+[[routes]]
+name = "模型 API"
+host = "api.example.com"
+path = "/"
+targets = ["127.0.0.1:5443"]
+cors = ["https://admin.example.com", "https://manage.example.com"]
+timeout_secs = 3600
+max_body_mib = 200
+
+[[routes]]
+name = "配置管理"
+host = "admin.example.com"
+path = "/"
+targets = ["127.0.0.1:5080"]
+
+[[routes]]
+name = "账户管理"
+host = "manage.example.com"
+path = "/"
+targets = ["127.0.0.1:5081"]

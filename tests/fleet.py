@@ -1,0 +1,575 @@
+"""Native end-to-end test. No external network, production credentials or containers."""
+
+import http.client
+import json
+import os
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = Path(sys.argv[1]).resolve()
+TOKEN = secrets.token_urlsafe(32)
+DOMAIN = "control.xabcio.internal"
+PEERS = ("alpha", "beta", "gamma")
+WEB = {"Origin": "https://" + DOMAIN, "X-Xabcio": "1"}
+ports = set()
+
+
+def port():
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            p = s.getsockname()[1]
+            if p not in ports:
+                ports.add(p)
+                return p
+
+
+def eventually(test, timeout=18):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            if test():
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+        time.sleep(0.15)
+    raise AssertionError("condition timed out: " + str(test))
+
+
+class Upstream(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(429 if self.path == "/busy" else 200)
+        self.end_headers()
+        self.wfile.write(b"alive")
+
+
+class Fleet:
+    def __init__(self, root):
+        self.root = root
+        self.procs = {}
+        self.log = open(root / "test.log", "w")
+        self.up = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=self.up.serve_forever, daemon=True).start()
+        self.tls, self.control = port(), port()
+        self.private = None if os.getenv("SINGLE_LISTENER") else port()
+        self.ports = {}
+        for name in ["ca", "control", *["node-" + k for k in (*PEERS, "unknown")]]:
+            subprocess.run(
+                [sys.executable, str(ROOT / "deploy/identity"), "pki", name],
+                cwd=root,
+                check=True,
+                stderr=self.log,
+            )
+        self.context = ssl.create_default_context(cafile=str(root / "pki/ca.pem"))
+        desc = (
+            (ROOT / "deploy/control.example.toml")
+            .read_text()
+            .split("[[nodes]]")[0]
+            .replace("9447", str(self.control))
+        )
+        (root / "run").mkdir()
+        (root / "data").mkdir()
+        if self.private:
+            desc += f'private_listen="127.0.0.1:{self.private}"\n'
+        for name in PEERS:
+            desc += f'[[nodes]]\nid="{name}"\nname="{name.capitalize()}"\ncert="pki/node-{name}.pem"\n'
+            remote = self.private and name != "alpha"
+            if remote:
+                desc += 'source="127.0.0.1"\n'
+            self.ports[name] = port()
+            tls = (
+                f'https="127.0.0.1:{self.tls}"\n[[gateway.tls]]\nhost="{DOMAIN}"\nadmin=true\ncert="pki/control.pem"\nkey="pki/control.key"'
+                if name == "alpha"
+                else ""
+            )
+            (root / (name + ".toml")).write_text(f'''[gateway]
+listen="127.0.0.1:{self.ports[name]}"
+admin="127.0.0.1:{port()}"
+threads=1
+{tls}
+[[routes]]
+name="{name} API"
+host="api.{name}.example"
+path="/"
+targets=["127.0.0.1:{self.up.server_port}"]
+timeout_secs=33 # keep comment
+[[routes]]
+name="public"
+host="outside.test"
+path="/ping"
+policy.status=204
+''')
+            agent = (
+                (ROOT / "deploy/node.example.toml")
+                .read_text()
+                .replace("9447", str(self.private if remote else self.control))
+                .replace("xabcio.toml", name + ".toml")
+                .replace("node-control", "node-" + name)
+            )
+            if name != "alpha":
+                agent = agent.split("console =")[0]
+            (root / ("node-" + name + ".toml")).write_text(agent)
+        (root / "control.toml").write_text(desc)
+
+    def start(self, name, token=TOKEN):
+        args = ["control"] if name == "control" else ["node", "node-" + name + ".toml"]
+        self.procs[name] = subprocess.Popen(
+            [BIN, *args],
+            cwd=self.root,
+            env=dict(os.environ, XABCIO_ADMIN_TOKEN=token),
+            stdout=self.log,
+            stderr=self.log,
+        )
+
+    def stop(self, name):
+        p = self.procs.pop(name)
+        if name == "control":
+            p.terminate()
+        else:
+            p.kill()
+        p.wait(timeout=7)
+
+    def api(
+        self,
+        path,
+        body=None,
+        method=None,
+        key=TOKEN,
+        status=200,
+        headers=None,
+        response_headers=None,
+    ):
+        conn = http.client.HTTPSConnection(DOMAIN, timeout=10, context=self.context)
+        conn.sock = self.context.wrap_socket(
+            socket.create_connection(("127.0.0.1", self.tls), timeout=8),
+            server_hostname=DOMAIN,
+        )
+        request_headers = dict(headers or {})
+        if key:
+            request_headers["Authorization"] = "Bearer " + key
+        if body is not None:
+            request_headers["Content-Type"] = "application/json"
+        conn.request(
+            method or ("GET" if body is None else "POST"),
+            path,
+            body=None if body is None else json.dumps(body).encode(),
+            headers=request_headers,
+        )
+        res = conn.getresponse()
+        if response_headers is not None:
+            response_headers.update({k.lower(): v for k, v in res.getheaders()})
+        data = res.read()
+        conn.close()
+        if status and res.status != status:
+            raise AssertionError(
+                (
+                    path,
+                    status,
+                    res.status,
+                    data[:180] if res.status >= 400 else "unexpected success",
+                )
+            )
+        if not status:
+            return res.status
+        return json.loads(data) if "json" in res.getheader("content-type", "") else data
+
+    def login(self, key, expires=None):
+        headers = {}
+        res = self.api(
+            "/api/session",
+            method="POST",
+            key=key,
+            headers=WEB,
+            response_headers=headers,
+        )
+        raw = headers["set-cookie"]
+        cookie, *flags = raw.split("; ")
+        assert cookie.startswith("__Host-xabcio=") and key not in cookie
+        assert set(flags) == {
+            "Path=/",
+            "Secure",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Max-Age=" + str(res["max_age"]),
+        }
+        if expires:
+            assert 0 < res["max_age"] <= expires
+        else:
+            assert res == {"max_age": 30 * 86400}
+        return {**WEB, "Cookie": cookie}
+
+    def wait(self, n=3):
+        eventually(lambda: self.api("/api/nodes", status=None) == 200)
+        eventually(lambda: sum(r["online"] for r in self.api("/api/nodes")) == n)
+
+    def traffic(self, n, path="/", status=200):
+        c = http.client.HTTPConnection("127.0.0.1", self.ports[n], timeout=3)
+        c.request("GET", path, headers={"Host": f"api.{n}.example"})
+        resp = c.getresponse()
+        assert resp.status == status and resp.read() == b"alive"
+        c.close()
+
+    def test(self):
+        api = self.api
+        self.start("control")
+        for name in PEERS:
+            self.start(name)
+        self.wait()
+        print("mTLS · 3 distinct nodes", flush=True)
+        for n in PEERS:
+            self.traffic(n)
+            self.traffic(n, "/busy", 429)
+        api("/api/nodes", key="", status=401)
+        api("/api/v1/nodes", status=404)
+        assert api("/api/me")["role"] == "owner"
+        assert len(api("/api/certificates?node=alpha")) == 1
+        assert api("/api/certificates?node=beta") == []
+        assert len(api("/api/metrics?node=gamma")["routes"]) == 2
+        eventually(
+            lambda: api("/api/metrics?node=gamma")["routes"][0].get("hours"),
+            8,
+        )
+        for n in PEERS:
+            endpoint = "/api/stats?node=" + n
+            eventually(
+                lambda: api(endpoint)["routes"][0].get("diagnostics", {}).get("upstream_429") == 1
+            )
+            row = api(endpoint)["routes"][0]
+            assert row["failures"] == 0
+            assert "rule" not in row
+        if os.environ.get("BROWSER_TEST"):
+            subprocess.run(
+                [
+                    "node",
+                    os.environ["BROWSER_TEST"],
+                    str(self.tls),
+                    str(self.root / "profile"),
+                ],
+                input=TOKEN,
+                text=True,
+                check=True,
+                timeout=75,
+            )
+        if os.environ.get("CHECK_DOCS"):
+            assert "XABCIO" in api("/llms.txt", key="").decode()
+            spec = api("/openapi.json", key="")
+            assert "/api/me" in spec["paths"] and not any(
+                "/v1/" in p for p in spec["paths"]
+            )
+        # A valid CA alone must not admit an unregistered client.
+        with ssl.create_default_context(
+            cafile=str(self.root / "pki/ca.pem")
+        ).wrap_socket(socket.socket(), server_hostname=DOMAIN) as untrusted:
+            untrusted.settimeout(3)
+            try:
+                untrusted.connect(("127.0.0.1", self.control))
+                assert not untrusted.recv(1)
+            except ssl.SSLError:
+                pass
+        ctx = ssl.create_default_context(cafile=str(self.root / "pki/ca.pem"))
+        ctx.load_cert_chain(
+            self.root / "pki/node-unknown.pem", self.root / "pki/node-unknown.key"
+        )
+        try:
+            with ctx.wrap_socket(
+                socket.create_connection(("127.0.0.1", self.control), timeout=3),
+                server_hostname=DOMAIN,
+            ) as sock:
+                assert not sock.recv(1)
+        except ssl.SSLError:
+            pass
+        clone = (
+            (self.root / "gamma.toml")
+            .read_text()
+            .replace(f":{self.ports['gamma']}", f":{port()}")
+        )
+        import re
+
+        (self.root / "unknown.toml").write_text(
+            re.sub(r'admin="[^"]+"', f'admin="127.0.0.1:{port()}"', clone)
+        )
+        (self.root / "node-unknown.toml").write_text(
+            (self.root / "node-gamma.toml").read_text().replace("gamma", "unknown")
+        )
+        self.start("unknown")
+        eventually(
+            lambda: "unregistered certificate" in (self.root / "test.log").read_text(),
+            6,
+        )
+        self.stop("unknown")
+        if self.private:
+            # Use the native TLS 1.3 client on both sides, including on macOS
+            # systems where the Python runtime only negotiates TLS 1.2.
+            for peer, endpoint in (("alpha", self.private), ("beta", self.control)):
+                reason = "node source does not match its certificate"
+                log = self.root / "test.log"
+                previous = log.read_text().count(reason)
+                cfg = (self.root / "node-gamma.toml").read_text()
+                cfg = cfg.replace("gamma.toml", "unknown.toml")
+                cfg = cfg.replace("node-gamma.", "node-" + peer + ".")
+                cfg = cfg.replace(f":{self.private}", f":{endpoint}")
+                (self.root / "node-unknown.toml").write_text(cfg)
+                self.start("unknown")
+                eventually(lambda: log.read_text().count(reason) > previous, 6)
+                self.stop("unknown")
+            self.wait()
+            print("private link · identity and listener binding · OK", flush=True)
+        grant = dict(
+            name="test editor",
+            role="editor",
+            nodes=["beta"],
+            domains=["*.beta.example"],
+        )
+        api("/api/keys", {**grant, "role": "owner"}, status=400)
+
+        def mint(role, **extra):
+            return api("/api/keys", {**grant, "role": role, **extra})
+
+        k = mint("editor")
+        editor = k["token"]
+        viewer = mint("viewer")["token"]
+        limited = mint("viewer", ips=["192.0.2.0/24"])["token"]
+        api("/api/me", key=limited, status=403)
+        api("/api/session", method="POST", key=limited, headers=WEB, status=403)
+        api("/api/session", method="POST", status=403)
+        api("/api/session?node=alpha", method="POST", headers=WEB, status=400)
+        owner_web = self.login(TOKEN)
+        editor_web = self.login(editor)
+        assert api("/api/me", key="", headers=editor_web)["role"] == "editor"
+        api("/api/keys", key="", headers=editor_web, status=403)
+        api("/api/me", key="invalid", headers=owner_web, status=401)
+        api("/api/me", key="", headers={"Cookie": owner_web["Cookie"]}, status=403)
+        api("/api/session", method="POST", key="", headers=owner_web, status=401)
+        for origin in (None, "https://other.example"):
+            h = dict(owner_web)
+            if not origin:
+                del h["Origin"]
+            else:
+                h["Origin"] = origin
+            api("/api/session", method="DELETE", key="", headers=h, status=403)
+        assert api("/api/me", key="", headers=owner_web)["role"] == "owner"
+        short = mint("viewer", expires_at=int(time.time()) + 3)["token"]
+        brief = self.login(short, expires=3)
+        assert api("/api/me", key="", headers=brief)["role"] == "viewer"
+        eventually(lambda: api("/api/me", key="", headers=brief, status=None) == 401, 6)
+        print("session scope · same-origin checks · expiry", flush=True)
+        api("/api/keys", key=editor, status=403)
+        api("/api/events", key=editor, status=403)
+        api("/api/state?node=alpha", key=editor, status=403)
+        assert [r["id"] for r in api("/api/nodes", key=editor)] == ["beta"]
+        assert editor not in json.dumps(api("/api/keys"))
+        assert "source" not in api("/api/state?node=beta", key=editor)
+        state = api("/api/routes?node=beta", key=editor)
+        assert len(state["routes"]) == 1
+        visible = api("/api/metrics?node=beta", key=editor)["routes"]
+        assert len(visible) == 1 and visible[0]["diagnostics"]["upstream_429"] == 1
+        rid = state["routes"][0]["id"]
+        req = dict(
+            node="beta",
+            revision=state["revision"],
+            route_id=rid,
+            patch={"timeout_secs": 90},
+        )
+        api("/api/changes", req, key=viewer, status=403)
+        api(
+            "/api/changes",
+            {**req, "patch": {"access_log": "all"}},
+            key=editor,
+            status=400,
+        )
+        api(
+            "/api/changes",
+            {**req, "patch": {"host": "outside.test"}},
+            key=editor,
+            status=403,
+        )
+        api(
+            "/api/changes",
+            {**req, "patch": {"targets": ["127.0.0.1:12345"]}},
+            key=editor,
+            status=403,
+        )
+        api(
+            "/api/changes",
+            {**req, "patch": {"timeout_secs": 0}},
+            key=editor,
+            status=422,
+        )
+        api(
+            "/api/changes",
+            dict(node="beta", revision=state["revision"], source=""),
+            key=editor,
+            status=403,
+        )
+        prev = api("/api/changes", {**req, "dry_run": True}, key=editor)
+        assert prev["id"] is None and prev["diff"][0]["after"]["timeout_secs"] == 90
+        assert not api("/api/changes", key=editor)
+        print("role, node, domain, IP, target scope · dry run", flush=True)
+        stale = api("/api/changes", req, key=editor)
+        d = api("/api/changes", req, key=editor)
+        path = "/api/changes/" + d["id"] + "/apply"
+        api(path, {}, key=editor, status=403)
+        assert api(path, {})["status"] == "applied"
+        assert api(path, {})["status"] == "applied"
+        api("/api/changes/" + stale["id"] + "/apply", {}, status=409)
+        assert (
+            api("/api/changes/" + stale["id"], method="DELETE")["status"] == "cancelled"
+        )
+        api("/api/changes", req, key=editor, status=409)
+        assert "# keep comment" in (self.root / "beta.toml").read_text()
+        assert api("/api/state?node=beta")["routes"][0]["rule"]["timeout_secs"] == 90
+        assert api("/api/state?node=alpha")["routes"][0]["rule"]["timeout_secs"] == 33
+        self.stop("control")
+        for n in PEERS:
+            self.traffic(n)
+        api("/api/nodes", status=503)
+        self.stop("beta")
+        self.start("beta")
+        eventually(lambda: self.traffic("beta") or True)
+        self.start("control")
+        self.wait()
+        assert api("/api/me", key="", headers=editor_web)["role"] == "editor"
+        assert api("/api/me", key="", headers=owner_web)["role"] == "owner"
+        latest = api("/api/routes?node=beta", key=editor)
+        assert latest["routes"][0]["id"] == rid
+        assert latest["routes"][0]["rule"]["timeout_secs"] == 90
+        rollback = "/api/deployments/" + d["id"] + "/rollback"
+        api(rollback, {"revision": "stale"}, status=409)
+        assert api(rollback, {"revision": latest["revision"]})["status"] == "applied"
+        assert api("/api/routes?node=beta")["routes"][0]["rule"]["timeout_secs"] == 33
+        assert len(api("/api/deployments?node=beta")) == 2
+        print("durable rollback · standalone restart · reconnect", flush=True)
+        op = mint("operator", targets=[f"127.0.0.1:{self.up.server_port}"])["token"]
+
+        def operator_edit(**kw):
+            state = api("/api/routes?node=beta", key=op)
+            change = api(
+                "/api/changes",
+                dict(node="beta", revision=state["revision"], **kw),
+                key=op,
+            )
+            applied = api("/api/changes/" + change["id"] + "/apply", {}, key=op)
+            assert applied["status"] == "applied"
+            return api("/api/routes?node=beta", key=op)["routes"]
+
+        rows = operator_edit(
+            rule=dict(
+                name="temp",
+                host="temp.beta.example",
+                path="/",
+                targets=[f"127.0.0.1:{self.up.server_port}"],
+            )
+        )
+        assert len(rows) == 2
+        assert len(operator_edit(route_id=rows[1]["id"], delete=True)) == 1
+        api("/api/keys/" + k["key"]["id"], method="DELETE")
+        api("/api/me", key=editor, status=401)
+        api("/api/me", key="", headers=editor_web, status=401)
+        assert any(e["action"] == "key.revoked" for e in api("/api/events"))
+        print("operator lifecycle · revocation and audit · OK", flush=True)
+        # An Owner can change just the log mode, with a visible diff and rollback.
+        src = api("/api/state?node=gamma")
+        assert src["gateway"]["access_log"] is False
+        candidate = src["source"].replace("[gateway]", '[gateway]\naccess_log="errors"')
+        change = dict(node="gamma", revision=src["revision"], source=candidate)
+        mixed = candidate.replace("threads=1", "threads=2")
+        api("/api/changes", {**change, "source": mixed}, status=400)
+        draft = api("/api/changes", change)
+        assert draft["diff"] == [
+            {"before": {"access_log": False}, "after": {"access_log": "errors"}}
+        ]
+        assert api("/api/changes/" + draft["id"] + "/apply", {})["status"] == "applied"
+        active = api("/api/state?node=gamma")
+        assert active["gateway"]["access_log"] == "errors"
+        self.traffic("gamma")
+        self.traffic("gamma", "/busy", 429)
+        eventually(
+            lambda: api("/api/stats?node=gamma")["routes"][0]
+            .get("diagnostics", {})
+            .get("upstream_429") == 2
+        )
+        rollback = "/api/deployments/" + draft["id"] + "/rollback"
+        api(rollback, {"revision": active["revision"]})
+        assert api("/api/state?node=gamma")["source"] == src["source"]
+        print("hot access log change · scope · preview · rollback · OK", flush=True)
+        # Concurrent applications never clobber a newer revision.
+        src = api("/api/state?node=gamma")
+        a, b = [
+            api(
+                "/api/changes",
+                dict(
+                    node="gamma",
+                    revision=src["revision"],
+                    route_id=src["routes"][0]["id"],
+                    patch={"timeout_secs": secs},
+                ),
+            )
+            for secs in (50, 60)
+        ]
+        from concurrent.futures import ThreadPoolExecutor
+
+        def commit(d):
+            return api("/api/changes/" + d["id"] + "/apply", {}, status=None)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert sorted(pool.map(commit, [a, b])) == [200, 409]
+        # Delegated identity can't retrieve a raw source or take over an unrelated node.
+        assert api("/api/nodes", key=viewer)[0]["routes"] == 1
+        api("/api/changes/" + a["id"], key=viewer, status=404)
+        api("/api/changes/" + a["id"] + "/apply", {}, key=op, status=404)
+        self.stop("gamma")
+        self.wait(2)
+        api("/api/state?node=gamma", status=503)
+        for n in ("alpha", "beta"):
+            self.traffic(n)
+        self.stop("control")
+        rotated = secrets.token_urlsafe(32)
+        self.start("control", rotated)
+        eventually(lambda: api("/api/me", key=rotated, status=None) == 200)
+        api("/api/me", key="", headers=owner_web, status=401)
+        fresh = self.login(rotated)
+        api("/api/session", method="DELETE", key="", headers=fresh)
+        api("/api/me", key="", headers=fresh, status=401)
+        print("session persistence · key rotation · logout · OK", flush=True)
+        sessions = [
+            h["Cookie"].split("=", 1)[1] for h in (owner_web, editor_web, brief, fresh)
+        ]
+        database = (self.root / "data/xabcio.redb").read_bytes()
+        logs = (self.root / "test.log").read_text()
+        assert "beta API GET " not in logs  # access_log defaults to off
+        assert logs.count("gamma API GET ") == logs.count("gamma API GET 429 ") == 1
+        for secret in (TOKEN, rotated, editor, viewer, limited, op, short, *sessions):
+            assert secret.encode() not in database
+            assert secret not in logs
+        print("concurrent edits · offline isolation · secret hygiene · OK", flush=True)
+
+    def close(self):
+        for n in list(self.procs):
+            self.stop(n)
+        self.up.shutdown()
+        self.up.server_close()
+        self.log.close()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="xabcio-fleet-") as d:
+        f = Fleet(Path(d))
+        try:
+            f.test()
+        except BaseException:
+            print((f.root / "test.log").read_text()[-2100:])
+            raise
+        finally:
+            f.close()

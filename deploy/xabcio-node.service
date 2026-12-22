@@ -1,0 +1,23 @@
+[Unit]
+Description=XABCIO Node
+After=network.target
+
+[Service]
+Type=exec
+NotifyAccess=exec
+WorkingDirectory=%h/0/xabcio
+Environment=XABCIO_GRACE_SECONDS=600
+EnvironmentFile=%h/0/xabcio/admin.env
+ExecStartPre=%h/0/xabcio/xabcio check xabcio.toml
+ExecStart=%h/0/xabcio/xabcio node node.toml
+ExecReload=%h/0/xabcio/reload --node %n
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=630
+LimitNOFILE=65535
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,451 @@
+use super::{
+    ApiResult, Hub,
+    auth::{Key, Role},
+    bad, denied, internal,
+    link::Node,
+    store::{self, CHANGES, PENDING},
+};
+use crate::{
+    config::{Config, Edit, Rule, valid_id},
+    wire::{self, Answer, Call, Command, now},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proposal {
+    pub node: String,
+    revision: String,
+    route_id: Option<String>,
+    patch: Option<Value>,
+    rule: Option<Rule>,
+    #[serde(default)]
+    delete: bool,
+    // Owner-only complete documents. Scoped agents never get a document or write one.
+    source: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Release {
+    pub id: String,
+    pub node: String,
+    author: String,
+    operator: Option<String>,
+    created_at: u64,
+    updated_at: u64,
+    revision: String,
+    pub status: String,
+    before: String,
+    after: String,
+    rollback_of: Option<String>,
+    reason: Option<String>,
+}
+fn missing() -> Answer {
+    Answer::error(404, "找不到变更")
+}
+fn conflict() -> Answer {
+    Answer::error(409, "配置版本已变化，请刷新并重新预览")
+}
+fn source(s: &Value) -> ApiResult<&str> {
+    s["source"].as_str().ok_or_else(|| bad("节点配置不可用"))
+}
+fn parse(s: &str) -> ApiResult<Config> {
+    Config::parse(s).map_err(|e| Answer::error(422, &e))
+}
+fn check_scope(k: &Key, rule: &Rule) -> ApiResult<()> {
+    if k.owner() {
+        return Ok(());
+    }
+    if rule.targets.is_empty() || !rule.domains().all(|h| k.domain(h)) {
+        return Err(denied());
+    }
+    Ok(())
+}
+impl Proposal {
+    fn render(self, key: &Key, old: &str, config: &Config) -> ApiResult<String> {
+        let count = self.source.is_some() as u8
+            + self.patch.is_some() as u8
+            + self.rule.is_some() as u8
+            + self.delete as u8;
+        if count != 1 {
+            return Err(bad("请指定一项路由操作"));
+        }
+        if let Some(raw) = self.source {
+            if !key.owner() {
+                return Err(denied());
+            }
+            if self.route_id.is_some() {
+                return Err(bad("完整配置不能同时指定路由"));
+            }
+            return Ok(raw);
+        }
+        let index = if let Some(id) = &self.route_id {
+            let i = config
+                .routes
+                .iter()
+                .position(|r| r.identifier() == *id)
+                .ok_or_else(|| Answer::error(404, "找不到路由"))?;
+            check_scope(key, &config.routes[i])?;
+            Some(i)
+        } else {
+            None
+        };
+        let existing = index.map(|i| &config.routes[i]);
+        let rule = if self.delete {
+            if existing.is_none() {
+                return Err(bad("请指定删除的路由"));
+            }
+            None
+        } else {
+            let mut next = if let Some(patch) = self.patch {
+                let current = existing.ok_or_else(|| bad("请指定要修改的路由"))?;
+                let mut raw = json!(current);
+                let fields = patch
+                    .as_object()
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| bad("patch 不能为空"))?;
+                for (k, v) in fields {
+                    if !matches!(
+                        k.as_str(),
+                        "name"
+                            | "host"
+                            | "aliases"
+                            | "path"
+                            | "targets"
+                            | "timeout_secs"
+                            | "max_body_mib"
+                            | "cors"
+                    ) {
+                        return Err(bad("不支持该路由字段"));
+                    }
+                    raw[k] = v.clone();
+                }
+                raw.as_object_mut().unwrap().remove("policy");
+                serde_json::from_value(raw).map_err(|_| bad("路由字段类型错误"))?
+            } else {
+                self.rule.ok_or_else(|| bad("请提供路由"))?
+            };
+            if !next.policy.empty()
+                || !next.id.is_empty() && Some(&next.id) != self.route_id.as_ref()
+            {
+                return Err(bad("结构化操作不允许修改高级策略或 ID"));
+            }
+            next.id = self
+                .route_id
+                .unwrap_or_else(|| format!("r_{}", store::random::<12>()));
+            check_scope(key, &next)?;
+            if !key.owner() {
+                // Only explicit upstream addresses may be introduced. Changing the set
+                // of hostnames or match paths also counts as a new binding.
+                let same = existing.is_some_and(|r| {
+                    r.targets == next.targets
+                        && r.host == next.host
+                        && r.aliases == next.aliases
+                        && r.path == next.path
+                });
+                if !same && !next.targets.iter().all(|s| key.grant.targets.contains(s)) {
+                    return Err(denied());
+                }
+            }
+            Some(next)
+        };
+        Edit { index, rule }.apply(old).map_err(|e| bad(&e))
+    }
+}
+impl Release {
+    pub fn matches(&self, s: &Value) -> bool {
+        self.status == "applied" && s["source"] == self.after
+    }
+    pub fn visible(&self, k: &Key) -> bool {
+        k.owner() || (k.node(&self.node) && k.id == self.author)
+    }
+    pub fn detail(&self, k: &Key) -> Value {
+        let mut v = self.view();
+        v["diff"] = diff(&self.before, &self.after);
+        if !k.owner() {
+            for change in v["diff"].as_array_mut().unwrap() {
+                for side in ["before", "after"] {
+                    if let Some(rule) = change[side].as_object_mut() {
+                        rule.remove("policy");
+                    }
+                }
+            }
+        }
+        v
+    }
+    pub fn view(&self) -> Value {
+        json!({"id":self.id,"node":self.node,"author":self.author,"operator":self.operator,
+            "created_at":self.created_at,"updated_at":self.updated_at,"revision":self.revision,"status":self.status,
+            "rollback_of":self.rollback_of,"reason":self.reason})
+    }
+    fn mark(&mut self, hub: &Hub, status: &str) -> ApiResult<()> {
+        self.status = status.into();
+        self.updated_at = now();
+        hub.db
+            .release(self, self.operator.as_deref().unwrap_or(&self.author))
+            .map_err(internal)
+    }
+}
+fn diff(before: &str, after: &str) -> Value {
+    let map = |s: &str| {
+        Config::parse(s)
+            .map(|c| {
+                let routes = c
+                    .routes
+                    .into_iter()
+                    .map(|r| (r.identifier(), json!(r)))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                (c.gateway.access_log, routes)
+            })
+            .unwrap_or_default()
+    };
+    let (old_log, a) = map(before);
+    let (new_log, b) = map(after);
+    let mut out = Vec::new();
+    if old_log != new_log {
+        out.push(json!({"before":{"access_log":old_log},"after":{"access_log":new_log}}));
+    }
+    for id in a.keys().chain(b.keys().filter(|i| !a.contains_key(*i))) {
+        if a.get(id) != b.get(id) {
+            out.push(json!({"route_id":id,"before":a.get(id),"after":b.get(id)}));
+        }
+    }
+    Value::Array(out)
+}
+
+impl Hub {
+    pub fn release(&self, k: &Key, id: &str) -> ApiResult<Release> {
+        if !valid_id(id) {
+            return Err(missing());
+        }
+        self.db
+            .get::<Release>(CHANGES, id)
+            .map_err(internal)?
+            .filter(|r| r.visible(k))
+            .ok_or_else(missing)
+    }
+    fn pending(&self, n: &Node) -> ApiResult<Option<String>> {
+        self.db.get(PENDING, &n.id).map_err(internal)
+    }
+    // A disconnect can lose the acknowledgement *after* the atomic rename.
+    // Reconcile the exact bytes against a fresh full report, never replay a write.
+    pub fn reconcile(&self, n: &Node, s: &Value) -> wire::Result<()> {
+        let Ok(_guard) = n.update.try_lock() else {
+            return Ok(());
+        };
+        if let Some(id) = self.db.get::<String>(PENDING, &n.id)? {
+            let mut r = self
+                .db
+                .get::<Release>(CHANGES, &id)?
+                .ok_or("missing pending deployment")?;
+            let status = if s["source"] == r.after {
+                "applied"
+            } else if s["source"] == r.before {
+                "failed"
+            } else {
+                "conflict"
+            };
+            r.mark(self, status)
+                .map_err(|_| "could not reconcile release")?;
+        }
+        Ok(())
+    }
+    pub async fn propose(&self, key: &Key, p: Proposal) -> ApiResult<Value> {
+        if key.grant.role < Role::Editor {
+            return Err(denied());
+        }
+        let n = self.node(key, &p.node)?;
+        let _guard = n
+            .update
+            .try_lock()
+            .map_err(|_| Answer::error(409, "节点正在校验或发布"))?;
+        let state = n.state()?;
+        if state["revision"] != p.revision {
+            return Err(conflict());
+        }
+        let before = source(&state)?;
+        let dry = p.dry_run;
+        let revision = p.revision.clone();
+        let current = parse(before)?;
+        let after = p.render(key, before, &current)?;
+        let next = parse(&after)?;
+        if !current.gateway.can_reload(&next.gateway) {
+            return Err(bad("热更新只允许修改路由和 gateway.access_log"));
+        }
+        n.rpc(Command::Validate {
+            revision: revision.clone(),
+            source: after.clone(),
+        })
+        .await?;
+        if !dry && after == before {
+            return Err(bad("配置没有变化"));
+        }
+        let mut r = Release {
+            id: store::id(),
+            node: n.id.clone(),
+            author: key.id.clone(),
+            operator: None,
+            created_at: now(),
+            updated_at: now(),
+            revision,
+            status: "preview".into(),
+            before: before.into(),
+            after,
+            rollback_of: None,
+            reason: None,
+        };
+        if !dry {
+            r.mark(self, "draft")?;
+        }
+        let mut view = r.detail(key);
+        view["count"] = json!(next.routes.len());
+        if dry {
+            view["id"] = Value::Null;
+        }
+        Ok(view)
+    }
+    pub async fn apply(&self, c: &Call, key: &Key, id: &str, rollback: bool) -> ApiResult<Value> {
+        if key.grant.role < Role::Operator {
+            return Err(denied());
+        }
+        let initial = self.release(key, id)?;
+        let n = self.node(key, &initial.node)?;
+        let _guard = n
+            .update
+            .try_lock()
+            .map_err(|_| Answer::error(409, "此节点正在发布"))?;
+        let mut r = self.release(key, id)?;
+        if !rollback && r.status == "applied" {
+            return Ok(r.view());
+        }
+        if self.pending(n)?.is_some() {
+            return Err(Answer::error(409, "等待节点重连并确认上次发布"));
+        }
+        let state = n.state()?;
+        if rollback {
+            if self
+                .db
+                .get::<String>(store::HEADS, &n.id)
+                .map_err(internal)?
+                .as_deref()
+                != Some(id)
+                || !r.matches(&state)
+                || c.body["revision"] != state["revision"]
+            {
+                return Err(conflict());
+            }
+            let revision = state["revision"].as_str().ok_or_else(conflict)?.to_string();
+            n.rpc(Command::Validate {
+                revision: revision.clone(),
+                source: r.before.clone(),
+            })
+            .await?;
+            r = Release {
+                id: store::id(),
+                node: n.id.clone(),
+                author: key.id.clone(),
+                operator: None,
+                created_at: now(),
+                updated_at: now(),
+                revision,
+                status: "draft".into(),
+                before: r.after,
+                after: r.before,
+                rollback_of: Some(r.id),
+                reason: None,
+            };
+        }
+        if r.status != "draft" || state["revision"] != r.revision || source(&state)? != r.before {
+            return Err(conflict());
+        }
+        // Recheck expiry/revocation after async validation and before the commit.
+        if self.authenticate(c)?.id != key.id {
+            return Err(denied());
+        }
+        r.operator = Some(key.id.clone());
+        r.mark(self, "applying")?;
+        match n
+            .rpc(Command::Publish {
+                revision: r.revision.clone(),
+                source: r.after.clone(),
+            })
+            .await
+        {
+            Ok(s) if source(&s)? == r.after => {
+                r.mark(self, "applied")?;
+                Ok(r.view())
+            }
+            Err(e) if e.code < 500 => {
+                r.reason = Some("节点拒绝配置".into());
+                r.mark(self, "failed")?;
+                Err(e)
+            }
+            _ => Err(Answer {
+                code: 503,
+                data: json!({"error":"尚未收到节点回执，请查询变更状态","id":r.id}),
+            }),
+        }
+    }
+    pub fn cancel(&self, k: &Key, id: &str) -> ApiResult<Value> {
+        let first = self.release(k, id)?;
+        let n = self.node(k, &first.node)?;
+        let _guard = n.update.try_lock().map_err(|_| conflict())?;
+        let mut r = self.release(k, id)?;
+        if r.status != "draft" {
+            return Err(conflict());
+        }
+        r.operator = Some(k.id.clone());
+        r.mark(self, "cancelled")?;
+        Ok(r.view())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::store::Store;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_acknowledgement_is_reconciled_after_restart() {
+        let path = std::env::temp_dir().join(format!("xabcio-{}.redb", store::id()));
+        let open = || Hub {
+            owner: String::new(),
+            nodes: Default::default(),
+            db: Store::open(&path).unwrap(),
+        };
+        let node = Node::fixture();
+        for (source, status) in [("new", "applied"), ("old", "failed"), ("third", "conflict")] {
+            let mut r = Release {
+                id: store::id(),
+                node: node.id.clone(),
+                author: "owner".into(),
+                operator: None,
+                created_at: now(),
+                updated_at: now(),
+                revision: "old-revision".into(),
+                before: "old".into(),
+                after: "new".into(),
+                rollback_of: None,
+                reason: None,
+                status: String::new(),
+            };
+            r.mark(&open(), "applying").unwrap();
+            let hub = open();
+            assert_eq!(hub.pending(&node).unwrap().as_ref(), Some(&r.id));
+            hub.reconcile(&node, &json!({"source":source})).unwrap();
+            assert!(hub.pending(&node).unwrap().is_none());
+            let read: Release = hub.db.get(CHANGES, &r.id).unwrap().unwrap();
+            assert_eq!(read.status, status);
+            assert_eq!(
+                hub.db
+                    .get::<String>(store::HEADS, &node.id)
+                    .unwrap()
+                    .as_ref()
+                    == Some(&r.id),
+                status == "applied"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}

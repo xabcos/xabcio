@@ -1,0 +1,316 @@
+use crate::{policy::Policy, tls::Site};
+use http::{HeaderMap, uri::Authority};
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::{IpAddr, SocketAddr},
+};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
+
+pub const MAX_CONFIG: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub gateway: Gateway,
+    #[serde(default)]
+    pub routes: Vec<Rule>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Gateway {
+    pub listen: SocketAddr,
+    pub admin: SocketAddr,
+    #[serde(default)]
+    pub threads: usize,
+    pub https: Option<SocketAddr>,
+    #[serde(default)]
+    pub tls: Vec<Site>,
+    #[serde(default)]
+    pub trusted_proxies: Vec<IpNet>,
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    pub acme_root: Option<String>,
+    #[serde(default)]
+    pub access_log: crate::access::Mode,
+    #[serde(default)]
+    pub drop_unknown_hosts: bool,
+}
+
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub path: String,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Policy::empty")]
+    pub policy: Policy,
+    #[serde(default)]
+    pub cors: Vec<String>,
+    #[serde(default = "hour")]
+    pub timeout_secs: u64,
+    #[serde(default = "body_limit")]
+    pub max_body_mib: u64,
+}
+
+fn hour() -> u64 {
+    3600
+}
+fn body_limit() -> u64 {
+    200
+}
+
+pub fn valid_host(host: &str) -> bool {
+    host == "*"
+        || (host.len() <= 253
+            && host.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }))
+}
+
+fn valid_origin(s: &str) -> bool {
+    let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    !rest.contains('@')
+        && rest.parse::<Authority>().is_ok_and(|a| {
+            !a.host().is_empty()
+                && a.host() != "*"
+                && (a.host().len() == rest.len() || a.port_u16().is_some_and(|p| p != 0))
+        })
+}
+
+impl Config {
+    pub fn parse(source: &str) -> Result<Self, String> {
+        if source.len() > MAX_CONFIG {
+            return Err("配置不能超过 256 KiB".into());
+        }
+        let conf: Config = toml_edit::de::from_str(source).map_err(|e| e.to_string())?;
+        let g = &conf.gateway;
+        if !g.admin.ip().is_loopback() {
+            return Err("管理地址必须是回环地址，例如 127.0.0.1:9080".into());
+        }
+        if g.admin.port() == 0 || g.listen.port() == 0 || g.admin.port() == g.listen.port() {
+            return Err("流量端口和管理端口必须非零且不同".into());
+        }
+        if g.threads > 256 {
+            return Err("threads 取值为 0 到 256".into());
+        }
+        if g.https.is_some() == g.tls.is_empty()
+            || g.https
+                .is_some_and(|a| [0, g.listen.port(), g.admin.port()].contains(&a.port()))
+        {
+            return Err("https 监听地址和 [[gateway.tls]] 需同时配置，并使用独立端口".into());
+        }
+        let mut names = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut matches = HashSet::new();
+        for r in &conf.routes {
+            let id = r.identifier();
+            if !valid_id(&id) || !ids.insert(id) {
+                return Err("路由 ID 不合法或已存在".into());
+            }
+            if r.name.trim().is_empty()
+                || r.name.chars().any(char::is_control)
+                || r.name.len() > 128
+                || !names.insert(r.name.trim())
+            {
+                return Err(format!("路由名称为空、重复或过长「{}」", r.name));
+            }
+            if !valid_host(&r.host)
+                || !r.path.starts_with('/')
+                || r.path.contains(['?', '#', '\\'])
+                || !r.path.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err(format!(
+                    "「{}」需要合法的域名或 *，路径应以 / 开始且不含查询参数",
+                    r.name
+                ));
+            }
+            for host in r.domains() {
+                if !r.policy.acme
+                    && g.tls
+                        .iter()
+                        .any(|site| site.admin && site.host.eq_ignore_ascii_case(host))
+                {
+                    return Err(format!("管理域名 {host} 仅支持 ACME 验证路由"));
+                }
+                if !valid_host(host)
+                    || !matches.insert((
+                        host.to_ascii_lowercase(),
+                        &r.path,
+                        r.policy.exact,
+                        &r.policy.pattern,
+                    ))
+                {
+                    return Err(format!("无效或重复的路由匹配条件 {host}{}", r.path));
+                }
+            }
+            r.policy.validate(g, r)?;
+            if r.targets.len() > 64
+                || r.targets.iter().collect::<HashSet<_>>().len() != r.targets.len()
+            {
+                return Err(format!("「{}」需要 1 至 64 个不重复的上游地址", r.name));
+            }
+            if !(1..=86400).contains(&r.timeout_secs) || !(1..=65536).contains(&r.max_body_mib) {
+                return Err(format!(
+                    "「{}」超时应为 1–86400 秒，请求体上限应为 1–65536 MiB",
+                    r.name
+                ));
+            }
+            if r.cors
+                .iter()
+                .any(|s| !(valid_origin(s) || (s == "*" && r.cors.len() == 1)))
+            {
+                return Err(format!(
+                    "「{}」跨域来源应填写完整源，例如 https://admin.example.com，或单独使用 *",
+                    r.name
+                ));
+            }
+        }
+        Ok(conf)
+    }
+}
+
+impl Gateway {
+    // New gateway fields remain restart-only unless explicitly allowed here.
+    pub fn can_reload(&self, next: &Self) -> bool {
+        self == next
+            || *self
+                == Self {
+                    access_log: self.access_log,
+                    ..next.clone()
+                }
+    }
+
+    pub fn forwarded_client(&self, remote: IpAddr, headers: &HeaderMap) -> Option<IpAddr> {
+        if !self.trusted_proxies.iter().any(|net| net.contains(&remote)) {
+            return None;
+        }
+        let client = headers
+            .get("cf-connecting-ip")?
+            .to_str()
+            .ok()?
+            .parse::<IpAddr>()
+            .ok()?;
+        Some(client.to_canonical())
+    }
+
+    pub fn workers(&self) -> usize {
+        if self.threads == 0 {
+            std::thread::available_parallelism().map_or(1, usize::from)
+        } else {
+            self.threads
+        }
+    }
+}
+pub fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+impl Rule {
+    // Legacy files need no migration. Pin the ID on the first structured edit.
+    pub fn identifier(&self) -> String {
+        if !self.id.is_empty() {
+            return self.id.clone();
+        }
+        let key = serde_json::to_vec(&(
+            &self.host.to_ascii_lowercase(),
+            &self.path,
+            self.policy.exact,
+            &self.policy.pattern,
+        ))
+        .unwrap();
+        format!("r_{}", hex::encode(&openssl::sha::sha256(&key)[..12]))
+    }
+    pub fn domains(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.host.as_str()).chain(self.aliases.iter().map(String::as_str))
+    }
+}
+
+// Patch only the selected table. Preserve surrounding comments and handwritten settings.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edit {
+    pub index: Option<usize>,
+    pub rule: Option<Rule>,
+}
+
+impl Edit {
+    pub fn apply(self, source: &str) -> Result<String, String> {
+        let mut doc = source.parse::<DocumentMut>().map_err(|e| e.to_string())?;
+        let entries = doc
+            .entry("routes")
+            .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
+            .as_array_of_tables_mut()
+            .ok_or("请在 TOML 中使用 [[routes]] 定义路由")?;
+        if self.index.is_some_and(|i| i >= entries.len()) {
+            return Err("路由不存在".into());
+        }
+        if let Some(rule) = self.rule {
+            let mut table = Table::new();
+            let row = match self.index {
+                Some(i) => entries.get_mut(i).unwrap(),
+                None => &mut table,
+            };
+            if !rule.policy.empty() {
+                return Err("高级策略请通过完整 TOML 修改".into());
+            }
+            if rule.aliases.is_empty() {
+                row.remove("aliases");
+            }
+            let fields = toml_edit::ser::to_document(&rule).map_err(|e| e.to_string())?;
+            for (key, item) in fields.iter() {
+                if key == "policy" {
+                    continue;
+                }
+                if let Some(old) = row.get_mut(key).and_then(Item::as_value_mut) {
+                    if let Some(v) = item.as_value() {
+                        let decor = old.decor().clone();
+                        *old = v.clone();
+                        *old.decor_mut() = decor;
+                    }
+                } else if !matches!(
+                    (
+                        key,
+                        rule.cors.is_empty(),
+                        rule.timeout_secs,
+                        rule.max_body_mib
+                    ),
+                    ("cors", true, _, _)
+                        | ("timeout_secs", _, 3600, _)
+                        | ("max_body_mib", _, _, 200)
+                ) {
+                    row.insert(key, item.clone());
+                }
+            }
+            if self.index.is_none() {
+                entries.push(table);
+            }
+        } else {
+            entries.remove(self.index.ok_or("缺少路由索引")?);
+            if entries.is_empty() {
+                doc.remove("routes");
+            }
+        }
+        Ok(doc.to_string())
+    }
+}

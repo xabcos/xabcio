@@ -1,0 +1,11 @@
+listen = "127.0.0.1:9447"
+console = "run/control.sock"
+database = "data/xabcio.redb"
+ca = "pki/ca.pem"
+cert = "pki/control.pem"
+key = "pki/control.key"
+
+[[nodes]]
+id = "control"
+name = "Control"
+cert = "pki/node-control.pem"

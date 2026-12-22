@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Reload configuration, or promote a staged Node from systemd's ExecReload."""
+
+import fcntl
+import http.client
+import json
+import os
+import select
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def wait(child, probe, seconds=10):
+    end = time.monotonic() + seconds
+    while not select.select([child], [], [], 0)[0]:
+        if probe():
+            return
+        if time.monotonic() >= end:
+            raise TimeoutError(probe.__name__)
+        time.sleep(0.04)
+    raise RuntimeError("candidate exited")
+
+
+def promote(unit, pid):
+    address = os.environ["NOTIFY_SOCKET"]
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.sendto(f"MAINPID={pid}".encode(), address)
+    for _ in range(30):
+        current = subprocess.check_output(
+            ["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"],
+            timeout=2,
+        )
+        if int(current) == pid:
+            return
+        time.sleep(0.05)
+    raise RuntimeError("systemd did not confirm MAINPID")
+
+
+def upgrade(unit, call):
+    # Keep the lock until the old process has been told to drain. The new
+    # Control session and all configuration writes respect this same lock.
+    directory = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    old = int(os.environ["MAINPID"])
+    live = Path("xabcio")
+    staged = Path("xabcio.next")
+    run = Path("run")
+    transfer = run / "upgrade.sock"
+    candidate = run / "xabcio"
+    if run.is_symlink() or run.stat().st_uid != os.getuid() or run.stat().st_mode & 0o077:
+        raise ValueError("expected private run directory")
+    meta = staged.lstat()
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+        raise ValueError("unsafe xabcio.next")
+    if any(p.exists() or p.is_symlink() for p in (transfer, candidate)):
+        raise ValueError("unfinished upgrade in run/")
+    if "security.capability" in os.listxattr(live) and os.getxattr(
+        live, "security.capability"
+    ) != os.getxattr(staged, "security.capability"):
+        raise ValueError("candidate must retain the service capabilities")
+    before = call("state")
+    if old <= 1 or before.get("pid") != old or "NOTIFY_SOCKET" not in os.environ:
+        raise ValueError("expected a supervised, upgrade-capable Node")
+    source = Path("xabcio.toml").read_bytes()
+    if before["source"].encode() != source:
+        raise ValueError("reload configuration first")
+
+    def ready():
+        state = call("state")
+        if state.get("pid") != pid:
+            return False
+        if state["source"].encode() != source or Path("xabcio.toml").read_bytes() != source:
+            raise ValueError("configuration changed")
+        return all(t["health"] == "up" for r in state["routes"] for t in r["targets"])
+
+    staged.rename(candidate)
+    child = None
+    try:
+        # Let the service manager adopt the child before MAINPID. Otherwise
+        # systemd 252 treats it as external and skips waiting on normal stop.
+        pid = int(subprocess.check_output(
+            ["/bin/sh", "-c", "run/xabcio node --upgrade node.toml >&2 & echo $!"]
+        ))
+        child = os.pidfd_open(pid)
+        wait(child, transfer.is_socket)
+        os.kill(old, signal.SIGUSR2)
+        wait(child, ready)
+        previous = Path("xabcio.previous")
+        previous.unlink(missing_ok=True)
+        os.link(live, previous)
+        os.replace(candidate, live)
+        try:
+            promote(unit, pid)
+        except BaseException:
+            os.replace(previous, live)
+            raise
+    except BaseException:
+        if child is not None:
+            try:
+                signal.pidfd_send_signal(child, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        if candidate.exists():
+            candidate.replace("xabcio.failed")
+        if transfer.is_socket():
+            transfer.unlink()
+        raise
+    os.kill(old, signal.SIGTERM)
+    print(f"Node {pid} serving, {old} draining")
+
+
+def main():
+    token = os.environ.get("XABCIO_ADMIN_TOKEN")
+    if not token:
+        for line in Path(__file__).with_name("admin.env").read_text().splitlines():
+            if line.startswith("XABCIO_ADMIN_TOKEN="):
+                token = line.split("=", 1)[1].strip()
+    if not token:
+        sys.exit("missing XABCIO_ADMIN_TOKEN")
+    port = int(os.environ.get("XABCIO_ADMIN_PORT", "9080"))
+    headers = {
+        "Authorization": "Bearer " + token,
+        "X-Xabcio": "1",
+        "Content-Type": "application/json",
+    }
+
+    def call(path, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        try:
+            conn.request(
+                "GET" if body is None else "POST", "/api/" + path, body, headers
+            )
+            res = conn.getresponse()
+            data = json.loads(res.read())
+            if res.status != 200:
+                sys.exit(f"reload failed (HTTP {res.status})")
+            return data
+        finally:
+            conn.close()
+
+    if sys.argv[1:2] == ["--node"] and Path("xabcio.next").exists():
+        return upgrade(sys.argv[2], call)
+
+    revision = call("stats")["revision"]
+    state = call("reload", json.dumps({"revision": revision}))
+    print(
+        f"xabcio v{state['build']}, config {state['version']}, {len(state['routes'])} routes"
+    )
+
+
+if __name__ == "__main__":
+    main()

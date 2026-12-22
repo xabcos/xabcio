@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>𝐗𝐀𝐁𝐂𝐈𝐎 · 流量网关</title>
+    <link rel="icon" href="/mark.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/fleet.js" defer></script>
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap nav">
+        <a class="brand" href="#routes" aria-label="XABCIO"
+          ><img src="/mark.svg" width="34" height="34" alt="" />𝐗𝐀𝐁𝐂𝐈𝐎</a
+        >
+        <nav aria-label="主导航">
+          <a href="#overview" data-fleet hidden>概览</a>
+          <a href="#nodes" data-fleet hidden>节点</a>
+          <a href="#routes" id="routesLink"><i data-icon="route"></i>流量路由</a>
+          <a href="#certificates" data-fleet hidden>证书</a>
+          <a href="#deployments" data-fleet hidden>发布</a>
+          <a href="#keys" data-fleet="owner" hidden>密钥</a>
+          <a href="#events" data-fleet="owner" hidden>事件</a>
+          <a href="#config" id="configLink"><i data-icon="file"></i>配置文件</a>
+        </nav>
+        <div class="actions">
+          <select id="peer" aria-label="当前节点" hidden></select>
+          <span class="connection"
+            ><b class="dot pending" id="liveDot"></b><span id="connection">正在连接</span></span
+          >
+          <button class="icon" id="theme" title="切换主题" aria-label="切换主题"></button>
+          <button class="icon" id="logout" title="退出管理" aria-label="退出管理" hidden>
+            <i data-icon="logout"></i>
+          </button>
+        </div>
+      </div>
+    </header>
+    <main class="wrap" hidden>
+      <section id="fleet" hidden>
+        <div class="heading">
+          <div>
+            <h1 id="pageTitle"></h1>
+            <p class="subtitle" id="caption"></p>
+          </div>
+          <div class="tools">
+            <a id="agentGuide" href="/llms.txt" target="_blank" rel="noopener" hidden>llms.txt ↗</a>
+            <button class="primary" id="createKey" hidden><i data-icon="plus"></i>创建密钥</button>
+            <button id="sync" class="icon outline" title="刷新" aria-label="刷新">
+              <i data-icon="refresh"></i>
+            </button>
+          </div>
+        </div>
+        <div id="panel"></div>
+      </section>
+      <section id="routes">
+        <div class="heading">
+          <div>
+            <h1>流量路由</h1>
+            <div class="meta">
+              <span id="listeners"></span><span id="workers"></span><span id="uptime"></span>
+            </div>
+          </div>
+          <button id="new" class="primary"><i data-icon="plus"></i>新建路由</button>
+        </div>
+        <div class="metrics">
+          <div><span>累计请求</span><strong id="requests"></strong></div>
+          <div><span>处理中</span><strong id="inflight"></strong></div>
+          <div><span>上游可达</span><strong id="health"></strong></div>
+          <div><span>5xx 响应</span><strong id="errors"></strong></div>
+          <div class="traffic">
+            <div><span>每秒请求</span><small>近 60 秒</small></div>
+            <div>
+              <strong id="rate">—</strong>
+              <svg
+                id="trend"
+                role="img"
+                aria-label="近 60 秒请求速率"
+                viewBox="0 0 180 42"
+                preserveAspectRatio="none"
+              >
+                <defs>
+                  <linearGradient id="shade" x2="0" y2="1">
+                    <stop stop-color="currentColor" stop-opacity=".25" />
+                    <stop offset="1" stop-color="currentColor" stop-opacity="0" />
+                  </linearGradient>
+                </defs>
+                <path
+                  d="M0 12H180 M0 25H180 M0 38H180"
+                  stroke="currentColor"
+                  stroke-opacity=".18"
+                  stroke-dasharray="3 4"
+                />
+                <path id="area" fill="url(#shade)" />
+                <path
+                  id="curve"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linejoin="round"
+                  stroke-linecap="round"
+                  fill="none"
+                />
+                <circle id="point" r="3" cx="176" cy="38" fill="currentColor" visibility="hidden" />
+              </svg>
+            </div>
+          </div>
+        </div>
+        <details id="diagnostics" hidden>
+          <summary>响应诊断<span id="signals"></span></summary>
+          <div id="breakdown"></div>
+          <p class="subtitle">流式连接包含当前的 SSE 和 101 升级连接。响应按路由累计。无状态码的请求需结合日志排查。</p>
+        </details>
+        <div class="toolbar">
+          <h2>路由列表 <span class="count" id="count"></span></h2>
+          <div class="tools">
+            <label class="search"
+              ><i data-icon="search"></i
+              ><input
+                id="search"
+                type="search"
+                aria-label="搜索路由"
+                placeholder="搜索名称、域名或地址"
+              /><kbd>/</kbd></label
+            >
+            <select id="filter" aria-label="按状态筛选">
+              <option value="">全部状态</option>
+              <option value="up">可用</option>
+              <option value="down">不可达</option>
+              <option value="mixed">部分可用</option>
+              <option value="local">本地响应</option>
+              <option value="pending">检测中</option>
+            </select>
+            <button class="icon outline" id="refresh" title="刷新指标" aria-label="刷新指标">
+              <i data-icon="refresh"></i>
+            </button>
+          </div>
+        </div>
+        <section class="table" aria-label="路由列表">
+          <div class="row th">
+            <span>名称</span><span>域名与路径</span><span>上游 / 响应</span><span class="num">请求数</span
+            ><span>状态</span><span></span>
+          </div>
+          <div id="rows"></div>
+          <div id="empty" hidden></div>
+        </section>
+      </section>
+      <section id="config" hidden>
+        <div class="heading">
+          <div>
+            <h1>配置文件</h1>
+            <div class="meta">
+              <span id="draftState">已同步</span><span>路由和访问日志支持热更新</span>
+            </div>
+          </div>
+          <div class="tools">
+            <button class="outline" id="rollback"><i data-icon="undo"></i>回退上一版</button
+            ><button class="outline" id="reload"><i data-icon="refresh"></i>从磁盘重载</button>
+          </div>
+        </div>
+        <div class="editor">
+          <div class="editorHead">
+            <span><i data-icon="file"></i>xabcio.toml</span>
+            <div class="tools">
+              <button class="plain" id="discard">放弃更改</button
+              ><button class="plain" id="copy"><i data-icon="copy"></i>复制</button>
+            </div>
+          </div>
+          <div class="source">
+            <pre id="numbers" aria-hidden="true"></pre>
+            <textarea id="raw" spellcheck="false" wrap="off" aria-label="TOML 配置"></textarea>
+          </div>
+          <div class="editorFoot">
+            <span id="result" role="status"></span>
+            <div class="tools">
+              <button class="outline" id="validate"><i data-icon="check"></i>校验</button>
+              <button class="primary" id="publish">保存并生效</button>
+            </div>
+          </div>
+        </div>
+      </section>
+      <footer><span id="footer"></span><span>Powered by Pingora</span></footer>
+    </main>
+    <dialog id="auth">
+      <form id="access">
+        <img src="/mark.svg" width="46" height="46" alt="" />
+        <h2>连接到 𝐗𝐀𝐁𝐂𝐈𝐎</h2>
+        <p id="authHint">密钥仅在当前页面有效，刷新后需重新输入。</p>
+        <label>管理密钥<input type="password" id="token" autocomplete="off" required /></label>
+        <label id="rememberRow" hidden>
+          <input type="checkbox" id="remember" checked />在此设备上保持登录 30 天
+        </label>
+        <div id="authError" class="error" role="alert"></div>
+        <button class="primary">连接网关<i data-icon="arrow"></i></button>
+      </form>
+    </dialog>
+    <dialog id="drawer">
+      <form id="editForm">
+        <div class="drawerHeader">
+          <h2 id="editTitle"></h2>
+          <button type="button" class="icon" id="close" aria-label="关闭"><i data-icon="close"></i></button>
+        </div>
+        <div class="fields">
+          <label
+            >路由名称<input name="name" required autocomplete="off" maxlength="100" placeholder="模型 API"
+          /></label>
+          <div class="pair">
+            <label
+              >匹配域名<input name="host" required placeholder="api.example.com" autocomplete="off"
+            /></label>
+            <label>路径前缀<input name="path" required placeholder="/" autocomplete="off" /></label>
+          </div>
+          <label
+            >域名别名<input name="aliases" autocomplete="off" placeholder="可选，多个域名用空格分隔"
+          /></label>
+          <label id="targetField"
+            >上游地址<textarea
+              name="targets"
+              rows="3"
+              placeholder="127.0.0.1:5443"
+              required
+              spellcheck="false"
+            ></textarea>
+            <small>每行一个主机与端口，可加 https://。多地址轮询，自动跳过不可达节点。</small></label
+          >
+          <div class="pair" id="limitField">
+            <label
+              >读写超时（秒）<input name="timeout_secs" type="number" min="1" max="86400" required
+            /></label>
+            <label
+              >请求体上限（MiB）<input name="max_body_mib" type="number" min="1" max="65536" required
+            /></label>
+          </div>
+          <label
+            >跨域来源<textarea
+              name="cors"
+              rows="2"
+              spellcheck="false"
+              placeholder="https://admin.example.com"
+            ></textarea>
+            <small>每行一个完整的来源。留空沿用上游响应，单独填写 * 允许所有来源。</small></label
+          >
+          <div id="nodeDetail"></div>
+          <div id="advanced" hidden>
+            <div id="policyHint"></div>
+            <button class="plain" type="button" id="jump">查看配置<i data-icon="arrow"></i></button>
+          </div>
+          <div class="error" role="alert" id="editError"></div>
+        </div>
+        <div class="buttons">
+          <button class="plain danger" id="remove" type="button"><i data-icon="trash"></i>删除</button>
+          <button class="outline" id="cancel" type="button">取消</button
+          ><button class="primary" id="save">保存并生效</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="keyBox">
+      <form id="keyForm">
+        <div class="drawerHeader">
+          <h2>创建管理密钥</h2>
+          <button type="button" class="icon" id="closeKey" aria-label="关闭">
+            <i data-icon="close"></i>
+          </button>
+        </div>
+        <div class="fields">
+          <label
+            >名称<input required name="name" maxlength="64" autocomplete="off" placeholder="部署助手"
+          /></label>
+          <div class="pair">
+            <label
+              >权限<select name="role">
+                <option value="viewer">Viewer · 只读</option>
+                <option value="editor">Editor · 提交草稿</option>
+                <option value="operator">Operator · 可发布</option>
+              </select></label
+            >
+            <label
+              >有效期<select name="days">
+                <option value="7">7 天</option>
+                <option value="30" selected>30 天</option>
+                <option value="90">90 天</option>
+                <option value="0">长期有效</option>
+              </select></label
+            >
+          </div>
+          <div>
+            <div class="legend">节点</div>
+            <div id="grants"></div>
+          </div>
+          <label
+            >授权域名<input name="domains" required placeholder="api.example.com 或 *.example.com" /><small
+              >空格分隔，单独使用 * 表示全部业务域名</small
+            ></label
+          >
+          <label
+            >允许绑定的上游<input name="targets" placeholder="127.0.0.1:5443" /><small
+              >仅允许精确匹配。留空时无法绑定新的上游。</small
+            ></label
+          >
+          <label>来源 IP 范围<input name="ips" placeholder="可选，CIDR 用空格分隔" /></label>
+          <div class="error" id="grantError" role="alert"></div>
+        </div>
+        <div class="tools"><button class="primary">创建密钥</button></div>
+      </form>
+      <form id="issued" method="dialog" hidden>
+        <h2>密钥已创建</h2>
+        <p>仅显示这一次，请存入安全的凭据管理器。</p>
+        <textarea id="secret" rows="4" readonly aria-label="新密钥"></textarea>
+        <div class="tools">
+          <button type="button" id="copyKey" class="outline">复制</button
+          ><button class="primary">完成</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="details">
+      <form method="dialog">
+        <h2 id="changeTitle"></h2>
+        <p id="changeInfo"></p>
+        <div id="diff"></div>
+        <div class="error" role="alert" id="detailError"></div>
+        <div class="tools" id="changeTools"></div>
+      </form>
+    </dialog>
+    <dialog id="confirm">
+      <form method="dialog">
+        <h2 id="confirmTitle"></h2>
+        <p id="confirmText"></p>
+        <div class="tools">
+          <button value="cancel" class="outline" autofocus>取消</button
+          ><button id="confirmOk" value="ok" class="primary">确认</button>
+        </div>
+      </form>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

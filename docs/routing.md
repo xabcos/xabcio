@@ -1,0 +1,77 @@
+# 路由策略
+
+每条 `[[routes]]` 必须填写 `name`、`host` 和 `path`。配置文件上限为 256 KiB。域名与路径条件不能重复。缺省读写超时 3600 秒，请求体上限 200 MiB。
+
+| 位置 | 配置项 | 含义 |
+| --- | --- | --- |
+| gateway | threads | 流量工作线程数，0 使用可用 CPU 数 |
+| gateway | trusted_proxies | 可信 CDN 的连接源 CIDR 列表，默认空 |
+| gateway | drop_unknown_hosts | 无匹配域名时断开 HTTP，默认返回 404。未知 TLS SNI 拒绝握手 |
+| gateway | access_log | [访问日志](#访问日志)可热更新，省略时关闭 |
+| routes | aliases | 其他完整域名 |
+| routes | targets | 1 至 64 个去重上游，写作 `host:port` 或 `https://host:port`。HTTPS 使用目标主机名作为 SNI |
+| routes | cors | 允许来源的完整列表。空值沿用上游，单独的 `*` 允许所有来源 |
+| routes.policy | exact、pattern | 精确匹配、对完整路径应用的正则，二者互斥。正则还须满足 path 前缀 |
+| routes.policy | connect_secs、max_body_kib | 连接超时默认 10 秒。KiB 上限覆盖 max_body_mib |
+| routes.policy | trusted_only、allow_clients、deny | 仅信任 CDN 转发、允许的客户端 CIDR、拒绝的连接源或客户端 CIDR |
+| routes.policy | allow_ua、deny_ua | 忽略大小写的 UA 正则，允许规则可豁免 UA 拒绝规则 |
+| routes.policy | response_headers | 设置响应头，禁止改写消息长度、分块、升级等传输头 |
+| routes.policy | cors_methods、cors_headers、cors_age | 预检允许方法、请求头和缓存秒数 |
+| routes.policy | minimal_headers | 为特定游戏端点精简请求头，普通请求设为 JSON，保留升级握手所需头。常规 API 应关闭 |
+| routes.policy | public_cache | 按路由启用小型公开内容内存缓存 |
+
+## 访问日志
+
+| `[gateway]` 中的配置 | 匹配路由后记录的请求 |
+| --- | --- |
+| `access_log = "errors"` | 最终写出 429 或 5xx，以及没有写出状态码的请求 |
+| `access_log = "all"` 或 `true` | 全部，包括成功请求和其他 4xx |
+| `access_log = "off"` 或 `false` | 关闭访问日志 |
+
+日志只包含路由名、方法、状态码、发送的正文字节数和耗时。状态码 0 对应 `no_response`，不能单凭它推断原因。响应头发出后中断的 200 流仍按 200 处理。访问日志不包含管理请求或未匹配路由的请求。
+
+每次请求沿用匹配路由时的日志设置。`off` 跳过计时，`errors` 为异常请求保留耗时，正常请求无需格式化和入队。异步队列最多容纳 4,096 行，满时丢弃新日志。路由计数和 Control 发布审计独立运行。
+
+## 本地响应
+
+`targets` 与 `status`、`redirect`、`file`、`acme` 五选一。以下示例独立于快速开始。
+
+```toml
+[gateway]
+listen = "127.0.0.1:8180"
+admin = "127.0.0.1:9080"
+
+[gateway.files]
+home = "public/index.html"
+theme = "public/theme.mp3"
+
+[[routes]]
+name = "首页"
+host = "example.com"
+path = "/"
+[routes.policy]
+exact = true
+file = "home"
+response_headers = { Cache-Control = "no-cache" }
+
+[[routes]]
+name = "健康检查"
+host = "example.com"
+path = "/health"
+policy.exact = true
+policy.status = 204
+
+[[routes]]
+name = "旧域名"
+host = "old.example.com"
+path = "/"
+policy.redirect = "https://example.com/"
+```
+
+文件相对配置文件解析。只提供显式列出的单文件，单个最多 32 MiB，支持 HEAD、单段 Range 和 HTML gzip。文件内容按修改时间与长度更新。重定向使用固定的 301 地址。
+
+## 公开缓存
+
+仅在明确需要的公开页面上开启。按协议、主机、路径与 Accept-Encoding 分键，每条路由最多 128 项，每项正文最多 1 MiB。仅收录显式声明 public 和正 max-age 的 200 响应，最多缓存一小时。带 Cookie、认证头、查询串、Range、条件头、Origin 的请求和设置 Cookie、SSE、复杂 Vary 的响应绕过缓存。
+
+网关在写出响应前遇到连接等错误时，可回送过期不超过 300 秒的内容。上游实际返回的 HTTP 5xx 直接透传。缓存随进程或路由替换清空，没有磁盘持久化、后台更新或条件重验证。登录、付费、上传和个性化接口应放在独立的无缓存路由上。

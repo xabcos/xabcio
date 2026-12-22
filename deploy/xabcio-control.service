@@ -1,0 +1,16 @@
+[Unit]
+Description=XABCIO Control
+After=network.target
+
+[Service]
+Type=exec
+WorkingDirectory=%h/0/xabcio
+EnvironmentFile=%h/0/xabcio/admin.env
+ExecStart=%h/0/xabcio/xabcio control control.toml
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

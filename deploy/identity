@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Issue private link certificates. Only the issuer needs the CA key."""
+
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+os.umask(0o077)
+if len(sys.argv) != 3 or not re.fullmatch(
+    r"(ca|control|node-[a-zA-Z0-9_-]{1,64})", sys.argv[2]
+):
+    sys.exit("usage: identity <private-directory> ca|control|node-<id>")
+root = Path(sys.argv[1])
+root.mkdir(parents=True, exist_ok=True, mode=0o700)
+os.chdir(root)
+name = sys.argv[2]
+if any(Path(name + suffix).exists() for suffix in [".pem", ".key"]):
+    sys.exit(
+        "identity already exists; choose a new name or rotate in a separate directory"
+    )
+
+
+def ssl(*args):
+    subprocess.run(["openssl", *args], check=True, stdout=subprocess.DEVNULL)
+
+
+with tempfile.TemporaryDirectory(dir=".") as work:
+    key, cert, conf, csr = [str(Path(work) / s) for s in ["key", "cert", "conf", "csr"]]
+    ssl(
+        "genpkey",
+        "-algorithm",
+        "EC",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-pkeyopt",
+        "ec_param_enc:named_curve",
+        "-out",
+        key,
+    )
+    base = (
+        "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN="
+        + name
+        + ".xabcio.internal\n[leaf]\n"
+    )
+    serial = "0x" + secrets.token_hex(16)
+    if name == "ca":
+        Path(conf).write_text(
+            base
+            + "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n"
+        )
+        ssl(
+            "req",
+            "-x509",
+            "-new",
+            "-sha256",
+            "-key",
+            key,
+            "-config",
+            conf,
+            "-extensions",
+            "leaf",
+            "-days",
+            "3650",
+            "-set_serial",
+            serial,
+            "-out",
+            cert,
+        )
+    else:
+        purpose = "serverAuth" if name == "control" else "clientAuth"
+        Path(conf).write_text(
+            base
+            + "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+            + "extendedKeyUsage="
+            + purpose
+            + "\nsubjectAltName=DNS:"
+            + name
+            + ".xabcio.internal\n"
+        )
+        ssl("req", "-new", "-key", key, "-config", conf, "-out", csr)
+        ssl(
+            "x509",
+            "-req",
+            "-in",
+            csr,
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-sha256",
+            "-set_serial",
+            serial,
+            "-days",
+            "730",
+            "-extfile",
+            conf,
+            "-extensions",
+            "leaf",
+            "-out",
+            cert,
+        )
+        ssl("verify", "-CAfile", "ca.pem", cert)
+    os.link(key, name + ".key")
+    os.link(cert, name + ".pem")

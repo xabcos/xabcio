@@ -1,0 +1,11 @@
+[gateway]
+listen = "127.0.0.1:8180"
+admin = "127.0.0.1:9080"
+access_log = "errors"
+
+[[routes]]
+name = "Health"
+host = "api.example.com"
+path = "/health"
+policy.exact = true
+policy.status = 204

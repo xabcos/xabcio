@@ -1,0 +1,56 @@
+# XABCIO
+
+[简体中文](README.md) · [Agent guide](web/llms.txt) · [OpenAPI](web/openapi.json)
+
+XABCIO is an HTTP gateway built on [Pingora](https://github.com/cloudflare/pingora). One Rust binary includes the proxy, the web console and an optional control plane. Run it on a single machine or manage several nodes from one console.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/console-dark.png">
+  <img alt="XABCIO console showing three local test nodes, their routes and request counts" src="docs/console.png">
+</picture>
+
+## Try it locally
+
+Use a current stable Rust toolchain on macOS or Linux with a C compiler, CMake, Make and Perl. The first build compiles OpenSSL. The example serves a local response on loopback and requires no backend or DNS changes.
+
+```sh
+git clone https://github.com/xabcos/xabcio.git
+cd xabcio
+cargo build --release --locked
+cp -n examples/quickstart.toml xabcio.toml
+./target/release/xabcio check
+./target/release/xabcio run
+```
+
+In another terminal, request the exact path with its configured host.
+
+```sh
+curl -i -H 'Host: api.example.com' http://127.0.0.1:8180/health
+```
+
+Expect `204 No Content`. Open the [local console](http://127.0.0.1:9080) to inspect the route and its request count. The console is in Chinese. To proxy traffic, add a route with your own upstream addresses or adapt [the reverse proxy example](xabcio.example.toml).
+
+Local processes can reach the standalone admin API without credentials by default. On shared machines, set `XABCIO_ADMIN_TOKEN` to a random secret before starting the gateway. Use a dedicated TLS hostname for remote access.
+
+## How it works
+
+- `xabcio run` reads a local TOML file. Publishing a valid route change swaps the active configuration while in-flight requests keep their existing routes.
+- `xabcio node` forwards requests from its local snapshot. It supports downstream HTTP/2, TLS, SSE and WebSockets. A node continues forwarding if its connection to Control drops.
+- `xabcio control` manages identities, change previews, publication, rollback and audit history in an embedded redb database. Nodes initiate the connection over mutual TLS.
+
+Read the [routing reference](docs/routing.md), [deployment guide](deploy/README.md), [multi-node guide](docs/control.md) and [benchmark notes](docs/performance.md) in Chinese.
+
+## Run the tests
+
+After the release build, use Python 3, OpenSSL and an HTTP/2-capable curl for the integration tests. They use temporary credentials and loopback listeners.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+python3 tests/gateway.py target/release/xabcio
+CHECK_DOCS=1 python3 tests/fleet.py target/release/xabcio
+python3 tests/upgrade.py target/release/xabcio
+```
+
+The last command checks connection draining. On Linux with a user systemd instance, add `--systemd` to test listener handoff between processes.

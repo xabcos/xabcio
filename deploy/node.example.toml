@@ -1,0 +1,8 @@
+config = "xabcio.toml"
+control = "127.0.0.1:9447"
+server_name = "control.xabcio.internal"
+ca = "pki/ca.pem"
+cert = "pki/node-control.pem"
+key = "pki/node-control.key"
+# Only on the same host as Control, serving the admin TLS domain.
+console = "run/control.sock"
