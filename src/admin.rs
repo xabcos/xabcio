@@ -192,7 +192,8 @@ impl Control {
         for r in &s.routes {
             let stats = &r.stats;
             let upstream = stats.upstream_5xx.load(Relaxed);
-            let gateway = stats.gateway_5xx.load(Relaxed);
+            let configured = stats.configured_5xx.load(Relaxed);
+            let gateway = stats.unexpected_5xx.load(Relaxed) + configured;
             let mut entry = json!({
                 "requests": stats.requests.load(Relaxed), "active": stats.active.load(Relaxed),
                 "failures": upstream + gateway,
@@ -211,6 +212,11 @@ impl Control {
                     "upstream_5xx": upstream, "gateway_5xx": gateway,
                     "no_response": stats.no_response.load(Relaxed),
                 });
+                // Only the local rollout worker needs the split. Keep the
+                // aggregate on the control link and in traffic statistics.
+                if matches!(report, Report::State) && configured != 0 {
+                    entry["diagnostics"]["configured_5xx"] = json!(configured);
+                }
             }
             let targets = r
                 .targets
@@ -398,7 +404,17 @@ impl Admin {
                 return json_response(200, &json!({"mode":"standalone","role":"owner"}));
             }
             ("GET", "/api/state") => {
-                return json_response(200, &self.control.snapshot(Report::State));
+                let mut state = self.control.snapshot(Report::State);
+                // A Linux Node with file capabilities can stat its own executable
+                // even when the rollout user cannot follow /proc/<pid>/exe.
+                if self.managed
+                    && !public
+                    && let Ok(meta) = fs::metadata("/proc/self/exe")
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    state["executable"] = json!({"dev":meta.dev(), "ino":meta.ino()});
+                }
+                return json_response(200, &state);
             }
             ("GET", "/api/stats") => {
                 return json_response(200, &self.control.snapshot(Report::Stats));

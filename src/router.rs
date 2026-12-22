@@ -6,7 +6,7 @@ use http::uri::Authority;
 use pingora::{prelude::HttpPeer, server::ShutdownWatch, services::background::BackgroundService};
 use std::path::Path;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     net::{SocketAddr, ToSocketAddrs},
     sync::{
         Arc,
@@ -18,7 +18,7 @@ use tokio::{
     net::TcpStream,
     sync::Notify,
     task::JoinSet,
-    time::{sleep, timeout},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 
 pub type Live = Arc<ArcSwap<Snapshot>>;
@@ -51,19 +51,21 @@ pub struct Stats {
     pub upstream_429: AtomicU64,
     pub gateway_429: AtomicU64,
     pub upstream_5xx: AtomicU64,
-    pub gateway_5xx: AtomicU64,
+    pub unexpected_5xx: AtomicU64,
+    pub configured_5xx: AtomicU64,
     pub no_response: AtomicU64,
 }
 
 impl Stats {
     // The errors log uses exactly the same outcomes as response diagnostics.
-    pub fn record(&self, status: u16, upstream: u16) -> bool {
+    pub fn record(&self, status: u16, upstream: u16, configured: bool) -> bool {
         let counter = match status {
             0 => &self.no_response,
             429 if upstream == status => &self.upstream_429,
             429 => &self.gateway_429,
             500..=599 if upstream == status => &self.upstream_5xx,
-            500..=599 => &self.gateway_5xx,
+            500..=599 if configured => &self.configured_5xx,
+            500..=599 => &self.unexpected_5xx,
             _ => return false,
         };
         counter.fetch_add(1, Relaxed);
@@ -90,7 +92,12 @@ impl Target {
         }
     }
 
-    fn resolve(raw: &str, g: &Gateway, rule: &Rule) -> Result<Vec<Self>, String> {
+    fn resolve(
+        raw: &str,
+        g: &Gateway,
+        rule: &Rule,
+        resolved: &mut HashMap<String, Vec<SocketAddr>>,
+    ) -> Result<Vec<Self>, String> {
         let tls = raw.starts_with("https://");
         let endpoint = raw
             .strip_prefix("https://")
@@ -103,13 +110,20 @@ impl Target {
         if host.is_empty() || endpoint.contains('@') || host.contains('*') {
             return Err(invalid());
         }
-        let addrs = (host, port)
-            .to_socket_addrs()
-            .map_err(|e| format!("无法解析「{raw}」 {e}"))?;
+        // Share answers within one snapshot, never across publications.
+        let addrs = match resolved.entry(endpoint.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(
+                (host, port)
+                    .to_socket_addrs()
+                    .map_err(|e| format!("无法解析「{raw}」 {e}"))?
+                    .collect(),
+            ),
+        };
         let mut targets = Vec::new();
         let connect = Duration::from_secs(rule.policy.connect_secs.unwrap_or(10));
         let io = Duration::from_secs(rule.timeout_secs);
-        for addr in addrs {
+        for &addr in addrs.iter() {
             let ip = addr.ip().to_canonical();
             if ip.is_unspecified()
                 || ip.is_multicast()
@@ -144,19 +158,34 @@ impl Target {
 impl Route {
     pub fn select(&self) -> Option<&HttpPeer> {
         let n = self.targets.len();
-        if n == 0 {
-            return None;
+        if n <= 1 {
+            let t = self.targets.first()?;
+            return (t.health.load(Relaxed) != DOWN).then_some(&t.peer);
         }
-        let i = if n == 1 {
-            0
-        } else {
-            self.next.fetch_add(1, Relaxed) % n
-        };
-        self.targets[i..]
-            .iter()
-            .chain(&self.targets[..i])
-            .find(|t| t.health.load(Relaxed) != DOWN)
-            .map(|t| &t.peer)
+        // Advance past the selected peer, even when one or more slots are down.
+        let mut start = self.next.load(Relaxed);
+        loop {
+            // During startup a slow first probe must not displace a known good peer.
+            let mut pending = None;
+            let i = (start..n)
+                .chain(0..start)
+                .find(|&i| {
+                    let health = self.targets[i].health.load(Relaxed);
+                    if health == UNKNOWN && pending.is_none() {
+                        pending = Some(i);
+                    }
+                    health == UP
+                })
+                .or(pending)?;
+            let next = if i + 1 == n { 0 } else { i + 1 };
+            match self
+                .next
+                .compare_exchange_weak(start, next, Relaxed, Relaxed)
+            {
+                Ok(_) => return Some(&self.targets[i].peer),
+                Err(actual) => start = actual,
+            }
+        }
     }
 }
 
@@ -174,6 +203,7 @@ impl Snapshot {
         let certificates = tls::load(&gateway, dir)?;
         let mut hosts = HashMap::<String, Vec<usize>>::new();
         let mut routes = Vec::with_capacity(rules.len());
+        let mut resolved = HashMap::new();
         let previous: HashMap<_, _> = old
             .into_iter()
             .flat_map(|s| s.routes.iter())
@@ -183,7 +213,7 @@ impl Snapshot {
             let mut targets = Vec::new();
             let mut seen = HashSet::new();
             for endpoint in &rule.targets {
-                for t in Target::resolve(endpoint, &gateway, &rule)? {
+                for t in Target::resolve(endpoint, &gateway, &rule, &mut resolved)? {
                     if seen.insert((t.addr, t.peer.is_tls(), t.peer.sni.clone())) {
                         targets.push(Arc::new(t));
                     }
@@ -264,37 +294,67 @@ impl Snapshot {
 
 pub struct Probes(pub Live, pub Arc<Notify>);
 
+type Origin = (SocketAddr, Vec<Arc<Target>>);
+
+// Return only failed sockets for the short retry cycle.
+async fn probe(mut origins: impl Iterator<Item = Origin>) -> Vec<Origin> {
+    let mut checks = JoinSet::new();
+    let mut failed = Vec::new();
+    loop {
+        while checks.len() < 32
+            && let Some((addr, targets)) = origins.next()
+        {
+            checks.spawn(async move {
+                let up = matches!(
+                    timeout(Duration::from_secs(2), TcpStream::connect(addr)).await,
+                    Ok(Ok(_))
+                );
+                for t in &targets {
+                    t.health.store(if up { UP } else { DOWN }, Relaxed);
+                }
+                (!up).then_some((addr, targets))
+            });
+        }
+        let Some(result) = checks.join_next().await else {
+            return failed;
+        };
+        if let Ok(Some(origin)) = result {
+            failed.push(origin);
+        }
+    }
+}
+
+impl Probes {
+    async fn sweep(&self) {
+        // Several paths can share an origin. Probe each socket once per sweep.
+        let mut sockets = HashMap::<_, Vec<_>>::new();
+        for t in self.0.load().routes.iter().flat_map(|r| &r.targets) {
+            sockets.entry(t.addr).or_default().push(Arc::clone(t));
+        }
+        let mut failed = probe(sockets.into_iter()).await;
+        let next = Instant::now() + Duration::from_secs(10);
+        let mut delay = Duration::from_secs(1);
+        while !failed.is_empty() && Instant::now() + delay < next {
+            sleep(delay).await;
+            // A large group of unreachable sockets must not postpone the next full sweep.
+            let Ok(remaining) = timeout_at(next, probe(failed.into_iter())).await else {
+                return;
+            };
+            failed = remaining;
+            delay = Duration::from_secs(2);
+        }
+        sleep_until(next).await;
+    }
+}
+
 #[async_trait]
 impl BackgroundService for Probes {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         loop {
-            let current = self.0.load_full();
-            // Several paths can share an origin. Probe each socket once per sweep.
-            let mut sockets = HashMap::<_, Vec<_>>::new();
-            for t in current.routes.iter().flat_map(|r| &r.targets) {
-                sockets.entry(t.addr).or_default().push(Arc::clone(t));
-            }
-            drop(current);
-            let mut checks = JoinSet::new();
-            for (addr, targets) in sockets {
-                if checks.len() >= 32 {
-                    checks.join_next().await;
-                }
-                checks.spawn(async move {
-                    let up = matches!(
-                        timeout(Duration::from_secs(2), TcpStream::connect(addr)).await,
-                        Ok(Ok(_))
-                    );
-                    for t in targets {
-                        t.health.store(if up { UP } else { DOWN }, Relaxed);
-                    }
-                });
-            }
-            while checks.join_next().await.is_some() {}
             tokio::select! {
-                _=shutdown.changed()=>break,
-                _=self.1.notified()=>{},
-                _=sleep(Duration::from_secs(10))=>{}
+                _ = shutdown.changed() => break,
+                _ = self.1.notified() => {},
+                _ = self.sweep() => {},
             }
         }
     }
@@ -309,16 +369,18 @@ mod tests {
     fn diagnostics_count_only_the_final_response() {
         let s = Stats::default();
         for status in [101, 200, 301, 403, 404, 413, 499, 600] {
-            assert!(!s.record(status, 503));
+            assert!(!s.record(status, 503, false));
         }
-        assert!(s.record(503, 503));
-        assert!(s.record(504, 0));
-        assert!(s.record(502, 503));
-        assert!(s.record(0, 503));
-        assert!(s.record(429, 429));
-        assert!(s.record(429, 0));
+        assert!(s.record(503, 503, false));
+        assert!(s.record(503, 0, true));
+        assert!(s.record(504, 0, false));
+        assert!(s.record(502, 503, false));
+        assert!(s.record(0, 503, false));
+        assert!(s.record(429, 429, false));
+        assert!(s.record(429, 0, true));
         assert_eq!(s.upstream_5xx.load(Relaxed), 1);
-        assert_eq!(s.gateway_5xx.load(Relaxed), 2);
+        assert_eq!(s.configured_5xx.load(Relaxed), 1);
+        assert_eq!(s.unexpected_5xx.load(Relaxed), 2);
         assert_eq!(s.no_response.load(Relaxed), 1);
         assert_eq!(s.upstream_429.load(Relaxed), 1);
         assert_eq!(s.gateway_429.load(Relaxed), 1);
@@ -341,7 +403,7 @@ name = "api" # custom note
 host = "api.example.com"
 aliases = ["legacy.example.com"]
 path = "/v1"
-targets = ["127.0.0.1:5001", "127.0.0.1:5002"]
+targets = ["127.0.0.1:5001", "127.0.0.1:5002", "127.0.0.1:5003"]
 [routes.policy]
 max_body_kib = 32
 deny = ["192.0.2.0/24"]
@@ -402,6 +464,7 @@ policy.status = 200
         let s = build(BASE).unwrap();
         let r = &s.routes[1];
         r.targets[0].health.store(DOWN, Relaxed);
+        r.targets[2].health.store(DOWN, Relaxed);
         for _ in 0..3 {
             assert!(std::ptr::eq(r.select().unwrap(), &r.targets[1].peer));
         }
@@ -410,6 +473,64 @@ policy.status = 200
         let next = Snapshot::build(BASE.into(), Some(&s), Path::new(".")).unwrap();
         assert!(Arc::ptr_eq(r, &next.routes[1]));
         assert_eq!(next.version, s.version + 1);
+    }
+
+    #[test]
+    fn round_robin_counts_only_available_peers() {
+        let s = build(BASE).unwrap();
+        let r = &s.routes[1];
+        r.targets[1].health.store(UP, Relaxed);
+        r.targets[2].health.store(UP, Relaxed);
+        for health in [UNKNOWN, DOWN] {
+            r.targets[0].health.store(health, Relaxed);
+            for i in 0..300 {
+                assert!(std::ptr::eq(
+                    r.select().unwrap(),
+                    &r.targets[1 + i % 2].peer
+                ));
+            }
+        }
+        r.targets[0].health.store(UP, Relaxed);
+        for i in 0..300 {
+            assert!(std::ptr::eq(r.select().unwrap(), &r.targets[i % 3].peer));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_failed_sockets_are_retried_before_the_next_sweep() {
+        use tokio::net::{TcpListener, TcpSocket};
+        let offline = TcpSocket::new_v4().unwrap();
+        offline.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let healthy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = healthy.local_addr().unwrap().to_string();
+        let source = BASE
+            .replace("127.0.0.1:5001", &offline.local_addr().unwrap().to_string())
+            .replace("127.0.0.1:5002", &addr)
+            .replace("127.0.0.1:5003", &format!("https://{addr}"));
+        let s = build(&source).unwrap();
+        let r = s.routes[1].clone();
+        let probes = Probes(Arc::new(ArcSwap::from_pointee(s)), Arc::default());
+        let check = async {
+            healthy.accept().await.unwrap();
+            while r.targets[0].status() != "down" {
+                sleep(Duration::from_millis(10)).await;
+            }
+            let _recovered = offline.listen(8).unwrap();
+            while r.targets[0].status() != "up" {
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(r.targets[1].status(), "up");
+            assert_eq!(r.targets[2].status(), "up");
+            assert!(
+                timeout(Duration::from_millis(100), healthy.accept())
+                    .await
+                    .is_err()
+            );
+        };
+        tokio::select! {
+            _ = probes.sweep() => panic!("retry missed the current sweep"),
+            result = timeout(Duration::from_secs(5), check) => result.unwrap(),
+        }
     }
 
     #[test]

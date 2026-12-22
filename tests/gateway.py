@@ -100,6 +100,8 @@ class Upstream(BaseHTTPRequestHandler):
             }
         ).encode()
         self.send_header("Content-Type", "application/json")
+        if self.path == "/public/large":
+            data = bytes(range(256)) * 4096
         if self.path.startswith("/public"):
             self.send_header("Cache-Control", "public, max-age=10")
         self.send_header("Content-Length", str(len(data)))
@@ -237,6 +239,22 @@ def stats(name="test"):
     return next(r for r in manage("stats")[1]["routes"] if r["name"] == name)
 
 
+def file_downloads():
+    print("local file ranges and stalled downstream writes", flush=True)
+    code, body, _ = call(edge, "/download", headers={"Range": "bytes=1-131074"})
+    assert code == 206 and body == (bytes(range(256)) * 513)[1:131075]
+    with socket.socket() as client:
+        client.settimeout(3)
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        client.connect(("127.0.0.1", edge))
+        client.sendall(b"GET /download HTTP/1.1\r\nHost: test.local\r\n\r\n")
+        assert b"200" in client.recv(256)
+        deadline = time.monotonic() + 4
+        while stats("download")["active"]:
+            assert time.monotonic() < deadline, "stalled download exceeded write timeout"
+            time.sleep(0.05)
+
+
 def checks():
     for _ in range(100):
         try:
@@ -350,6 +368,8 @@ def checks():
         no_response=0,
     )
     assert stats("maintenance")["diagnostics"]["gateway_5xx"] == 1
+    maintenance = next(r for r in manage()[1]["routes"] if r["name"] == "maintenance")
+    assert maintenance["diagnostics"]["configured_5xx"] == 1
     assert stats("throttle")["diagnostics"]["gateway_429"] == 1
     assert (
         call(edge, "/limit", "POST", headers={"Content-Length": str(2**20 + 1)})[0]
@@ -369,6 +389,11 @@ def checks():
     assert {json.loads(call(edge)[1])["port"] for _ in range(4)} == {a, b}
     assert call(edge, "/public")[2]["x-cache-status"] == "MISS"
     assert call(edge, "/public")[2]["x-cache-status"] == "HIT"
+    for expected in ("MISS", "HIT"):
+        code, data, headers = call(edge, "/public/large")
+        assert code == 200 and headers["x-cache-status"] == expected
+        assert data == bytes(range(256)) * 4096
+    file_downloads()
     assert (
         call(edge, "/public", headers={"Authorization": "Bearer private"})[2].get(
             "x-cache-status"
@@ -496,12 +521,14 @@ if __name__ == "__main__":
         a, b = [s.server_port for s in servers]
         edge, admin, https = port(), port(), port()
         certs()
+        Path("download.bin").write_bytes(bytes(range(256)) * 65536)
         source = f"""[gateway]
 listen="127.0.0.1:{edge}"
 admin="127.0.0.1:{admin}"
 https="127.0.0.1:{https}"
 threads=1
 access_log="errors"
+files={{download="download.bin"}}
 [[gateway.tls]]
 host="public.local"
 cert="public.crt"
@@ -549,6 +576,13 @@ host="test.local"
 path="/public"
 targets=["127.0.0.1:{a}"]
 policy.public_cache=true
+[[routes]]
+name="download"
+host="test.local"
+path="/download"
+policy.file="download"
+policy.exact=true
+timeout_secs=1
 """
         Path("test.toml").write_text(source)
         no_token = os.environ.copy()

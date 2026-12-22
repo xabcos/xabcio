@@ -10,6 +10,7 @@
 | gateway | access_log | [访问日志](#访问日志)可热更新，省略时关闭 |
 | routes | aliases | 其他完整域名 |
 | routes | targets | 1 至 64 个去重上游，写作 `host:port` 或 `https://host:port`。HTTPS 使用目标主机名作为 SNI |
+| routes | timeout_secs | 读写超时为 1 至 86400 秒。本地文件和缓存命中也受写超时限制，每次最多写 64 KiB，下载总时长可以超过该值 |
 | routes | cors | 允许来源的完整列表。空值沿用上游，单独的 `*` 允许所有来源 |
 | routes.policy | exact、pattern | 精确匹配、对完整路径应用的正则，二者互斥。正则还须满足 path 前缀 |
 | routes.policy | connect_secs、max_body_kib | 连接超时默认 10 秒。KiB 上限覆盖 max_body_mib |
@@ -19,6 +20,14 @@
 | routes.policy | cors_methods、cors_headers、cors_age | 预检允许方法、请求头和缓存秒数 |
 | routes.policy | minimal_headers | 为特定游戏端点精简请求头，普通请求设为 JSON，保留升级握手所需头。常规 API 应关闭 |
 | routes.policy | public_cache | 按路由启用小型公开内容内存缓存 |
+
+## 上游选择与恢复
+
+每次构建配置时，同一个主机和端口只解析一次。下一次构建重新解析，解析失败时保留现网快照。各路由独立设置 TLS 和超时。
+
+Node 每轮对相同的 IP 和端口只发起一次 TCP 探测，最多并发 32 个，单次限时 2 秒。探测完成 10 秒后开始下一轮。失败的地址先等 1 秒再试，之后间隔 2 秒，恢复后退出快速复测。重载配置会触发新一轮探测。
+
+请求优先在已通过探测的地址中轮询。仅当没有已确认可用的地址时，才尝试尚未完成首次探测的地址。已确认不可达的地址会被跳过，全部不可达时立即返回 502。已发出的请求不会因探测状态变化而重放。
 
 ## 访问日志
 

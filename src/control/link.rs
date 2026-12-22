@@ -75,6 +75,18 @@ impl Link {
     }
 }
 type Delivery = (Command, oneshot::Sender<Answer>);
+
+// A slow heartbeat can outlive a queued RPC. Once sent, a publish must
+// still finish the exchange so reconciliation sees the node's actual state.
+async fn next_rpc(rx: &mut mpsc::Receiver<Delivery>) -> Option<Delivery> {
+    while let Some((cmd, reply)) = rx.recv().await {
+        if !reply.is_closed() {
+            return Some((cmd, reply));
+        }
+    }
+    None
+}
+
 fn offline() -> Answer {
     Answer::error(503, "节点离线或连接超时，请检查实际生效版本")
 }
@@ -184,7 +196,7 @@ impl Hub {
         loop {
             let (cmd, reply) = tokio::select! {
                 _ = ticks.tick() => (Command::Poll { revision: revision.clone() }, None),
-                Some((cmd, reply)) = rx.recv() => (cmd, Some(reply)),
+                Some((cmd, reply)) = next_rpc(&mut rx) => (cmd, Some(reply)),
             };
             let mut r: Answer = timeout(Duration::from_secs(10), async {
                 wire::send(stream, &cmd).await?;
@@ -240,6 +252,33 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn expired_publish_is_skipped_before_sending() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let (reply, waiting) = oneshot::channel();
+        let publish = Command::Publish {
+            revision: "old".into(),
+            source: "new".into(),
+        };
+        tx.send((publish, reply)).await.unwrap();
+        assert!(timeout(Duration::ZERO, waiting).await.is_err());
+        let (reply, waiting) = oneshot::channel();
+        tx.send((
+            Command::Reload {
+                revision: "old".into(),
+            },
+            reply,
+        ))
+        .await
+        .unwrap();
+        drop(tx);
+        let (cmd, reply) = next_rpc(&mut rx).await.unwrap();
+        assert!(matches!(cmd, Command::Reload { .. }));
+        reply.send(Answer::ok(Value::Null)).unwrap();
+        assert_eq!(waiting.await.unwrap().code, 200);
+        assert!(next_rpc(&mut rx).await.is_none());
+    }
 
     #[test]
     fn heartbeat_reuses_the_report_until_a_reader_holds_it() {

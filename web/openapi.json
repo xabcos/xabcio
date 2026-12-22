@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "XABCIO",
-    "version": "0.2.6"
+    "version": "0.2.7"
   },
   "security": [
     {
@@ -1023,6 +1023,7 @@
           },
           "diff": {
             "type": "array",
+            "description": "Before and after values for rule or gateway changes. Owner previews include route_order arrays of {id, name} when rules move or a new rule precedes a retained rule. Configuration order breaks ties between matching routes of equal priority.",
             "items": {
               "type": "object"
             }

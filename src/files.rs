@@ -1,5 +1,5 @@
 // A closed set of named assets, plus the single ACME challenge directory. No directory listing.
-use crate::proxy::{Context, decorate};
+use crate::proxy::{Context, decorate, write_body};
 use bytes::Bytes;
 use flate2::{Compression, write::GzEncoder};
 use http::Method;
@@ -159,7 +159,7 @@ pub async fn serve(s: &mut Session, ctx: &Context, file: &File, challenge: bool)
     let empty = body.is_empty() || req.method == Method::HEAD;
     s.write_response_header(Box::new(resp), empty).await?;
     if !empty {
-        s.write_response_body(Some(body), true).await?;
+        write_body(s, body).await?;
     }
     Ok(())
 }

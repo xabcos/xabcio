@@ -482,6 +482,24 @@ policy.status=204
         # An Owner can change just the log mode, with a visible diff and rollback.
         src = api("/api/state?node=gamma")
         assert src["gateway"]["access_log"] is False
+        gateway, first, second = src["source"].split("[[routes]]")
+        order = [dict(id=r["id"], name=r["name"]) for r in src["routes"]]
+
+        def preview(*rules):
+            proposal = "[[routes]]".join([gateway, *rules])
+            return api("/api/changes", dict(node="gamma", revision=src["revision"],
+                                             source=proposal, dry_run=True))["diff"]
+
+        assert preview(second, first) == [
+            {"before": {"route_order": order}, "after": {"route_order": order[::-1]}}
+        ]
+        assert preview(first, second + "# note\n") == []
+        removed = preview(second)
+        assert len(removed) == 1 and removed[0]["route_id"] == order[0]["id"]
+        added = '\nid="new"\nname="New"\nhost="outside.test"\npath="/new"\npolicy.status=204\n'
+        assert len(preview(first, second, added)) == 1
+        inserted = preview(first, added, second)
+        assert inserted[0]["after"]["route_order"] == [order[0], dict(id="new", name="New"), order[1]]
         candidate = src["source"].replace("[gateway]", '[gateway]\naccess_log="errors"')
         change = dict(node="gamma", revision=src["revision"], source=candidate)
         mixed = candidate.replace("threads=1", "threads=2")

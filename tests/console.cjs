@@ -123,6 +123,14 @@ const fs = require('node:fs');
     assert(await page.isVisible('#logout'));
     const original = await page.inputValue('#raw');
     assert(original.includes('timeout_secs=33'));
+    const [gateway, first, second] = original.split('[[routes]]');
+    await page.fill('#raw', [gateway, second, first].join('[[routes]]'));
+    await page.click('#validate');
+    await page.locator('#diff').getByText('路由顺序').waitFor();
+    const order = await page.locator('#diff pre').allTextContents();
+    assert.match(order[0], /alpha API .* → public /);
+    assert.deepEqual(order[0].slice(2).split(' → '), order[1].slice(2).split(' → ').reverse());
+    await page.locator('#details').getByRole('button', { name: '关闭' }).click();
     await page.fill('#raw', original.replace('[gateway]', '[gateway]\naccess_log="errors"'));
     await page.click('#validate');
     await page

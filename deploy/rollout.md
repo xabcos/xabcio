@@ -62,7 +62,13 @@ docker build -t xabcio-setcap:1 - < deploy/setcap.Dockerfile
 
 所有目标先锁定发布、比对磁盘和进程中的配置、检查健康、校验二进制并执行 `check`。预检并行，任一失败都不会开始切换。临时文件通过硬链接放入 `xabcio.next`，由 `systemctl --user reload xabcio-node` 完成监听交接。旧进程保留已有连接，超过服务的退出宽限期仍可能断开。随附服务默认 600 秒。
 
-Control 主机先交接 Node。若 Control 仍运行旧程序，系统会短暂停止 Control、备份已关闭的 redb 到 `backup/rollout-*/` 并启动新 Control。此时管理接口会短暂不可用，Node 继续转发。切换时须保证新旧版本的控制协议、数据库与配置兼容。发布会等待先前在线的节点恢复，核对新配置版本并观察 3 秒。出现进程异常、上游不可达、网关自身 5xx 或回执不符时停止后续切换。
+Linux 上的受管 Node 从 0.2.7 起在本机 `/api/state` 报告自身可执行文件的设备号和 inode，预检与磁盘文件比对。旧版使用 `/proc/<pid>/exe`。仅当旧版文件带有 Linux 文件能力且读取该链接遇到权限限制时，改为核对版本号。这种兼容检查无法区分同版本的两次构建。
+
+即使多条路由指向同一地址，也要全部报告 `up`。使用 cgroup v2 时，若上一代 Node 仍在处理连接，升级和回退到其他二进制都需要等它退出。可用 `systemctl --user status xabcio-node` 核对进程，再重新执行预检。
+
+Control 主机先交接 Node。若 Control 仍运行旧程序，系统会短暂停止 Control、备份已关闭的 redb 到 `backup/rollout-*/` 并启动新 Control。此时管理接口会短暂不可用，Node 继续转发。切换时须保证新旧版本的控制协议、数据库与配置兼容。发布会等待先前在线的节点恢复，核对新配置版本并观察 3 秒。出现进程异常、上游不可达、非预设的网关 5xx 或回执不符时停止后续切换。
+
+从 0.2.7 开始，Node 本机 `/api/state` 会在有预设 5xx 响应时报告 `diagnostics.configured_5xx`。例如，维护页的 `policy.status = 503` 仍计入 `gateway_5xx`，发布检查只排除其中明确由配置返回的次数。旧版 Node 缺少该字段，检查仍按全部网关 5xx 执行。
 
 发布中途失败时，已交接的节点会保留当前版本。先运行 `deploy/rollout status`，结合主机上的 `journalctl --user -u xabcio-node -u xabcio-control` 确认结果。不要盲目重启 Node。要回退时，在工作流中明确填写此前成功的兼容版本 SHA，或在本机执行以下命令。
 

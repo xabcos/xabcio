@@ -49,7 +49,7 @@ jobs:
           python3 -B tests/gateway.py target/release/xabcio
           CHECK_DOCS=1 python3 -B tests/fleet.py target/release/xabcio
           python3 -B tests/upgrade.py target/release/xabcio --systemd
-          python3 -B tests/rollout_systemd.py target/release/xabcio
+          XABCIO_TEST_SETCAP=1 python3 -B tests/rollout_systemd.py target/release/xabcio
       - name: Package the tested Linux binary
         run: |
           mkdir dist

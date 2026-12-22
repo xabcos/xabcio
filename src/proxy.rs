@@ -35,6 +35,7 @@ pub struct Context {
     https: bool,
     trusted: bool,
     streaming: bool,
+    configured_response: bool,
     upstream_status: u16,
     fill: Option<Box<cache::Fill>>,
     access: Option<access::Entry>,
@@ -138,6 +139,16 @@ async fn reply(session: &mut Session, ctx: &Context, status: u16, preflight: boo
         session.write_response_body(None, true).await?;
     }
     Ok(())
+}
+
+// Bound each write separately so a progressing download can outlive the timeout.
+pub async fn write_body(s: &mut Session, mut bytes: Bytes) -> Result<()> {
+    const CHUNK: usize = 64 * 1024;
+    while bytes.len() > CHUNK {
+        s.write_response_body(Some(bytes.split_to(CHUNK)), false)
+            .await?;
+    }
+    s.write_response_body(Some(bytes), true).await
 }
 
 impl Proxy {
@@ -246,6 +257,7 @@ impl ProxyHttp for Proxy {
             }
         };
         let rule = &route.rule;
+        s.set_write_timeout(Some(Duration::from_secs(rule.timeout_secs)));
         let req = s.req_header();
         if !rule.cors.is_empty() {
             let origin = req.headers.get("origin");
@@ -283,7 +295,10 @@ impl ProxyHttp for Proxy {
             .status
             .or_else(|| rule.policy.redirect.as_ref().map(|_| 301))
         {
-            reply(s, ctx, status, false).await?;
+            let result = reply(s, ctx, status, false).await;
+            // The status can already be on the wire when H2 END_STREAM fails.
+            ctx.configured_response = s.response_written().is_some_and(|h| h.status == status);
+            result?;
             return Ok(true);
         }
         if let Some(cache) = &route.cache
@@ -300,7 +315,6 @@ impl ProxyHttp for Proxy {
             rule.timeout_secs.min(300)
         };
         s.set_read_timeout(Some(Duration::from_secs(upload_timeout)));
-        s.set_write_timeout(Some(Duration::from_secs(rule.timeout_secs)));
         Ok(false)
     }
     async fn request_body_filter(
@@ -492,7 +506,9 @@ impl ProxyHttp for Proxy {
     async fn logging(&self, s: &mut Session, _: Option<&Error>, ctx: &mut Context) {
         if let Some(r) = &ctx.route {
             let code = s.response_written().map_or(0, |h| h.status.as_u16());
-            let abnormal = r.stats.record(code, ctx.upstream_status);
+            let abnormal = r
+                .stats
+                .record(code, ctx.upstream_status, ctx.configured_response);
             if let Some(entry) = &ctx.access {
                 entry.finish(&r.rule.name, s, code, abnormal);
             }

@@ -89,8 +89,7 @@ impl Public {
         header.insert_header("age", age.as_secs().to_string())?;
         header.insert_header("x-cache-status", if stale { "STALE" } else { "HIT" })?;
         s.write_response_header(Box::new(header), false).await?;
-        s.write_response_body(Some(entry.body.clone()), true)
-            .await?;
+        crate::proxy::write_body(s, entry.body.clone()).await?;
         Ok(true)
     }
 }

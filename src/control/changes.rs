@@ -11,6 +11,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -163,7 +164,7 @@ impl Release {
     }
     pub fn detail(&self, k: &Key) -> Value {
         let mut v = self.view();
-        v["diff"] = diff(&self.before, &self.after);
+        v["diff"] = diff(&self.before, &self.after, k.owner());
         if !k.owner() {
             for change in v["diff"].as_array_mut().unwrap() {
                 for side in ["before", "after"] {
@@ -188,24 +189,48 @@ impl Release {
             .map_err(internal)
     }
 }
-fn diff(before: &str, after: &str) -> Value {
+fn diff(before: &str, after: &str, owner: bool) -> Value {
     let map = |s: &str| {
         Config::parse(s)
             .map(|c| {
+                let mut order = Vec::new();
                 let routes = c
                     .routes
                     .into_iter()
-                    .map(|r| (r.identifier(), json!(r)))
-                    .collect::<std::collections::BTreeMap<_, _>>();
-                (c.gateway.access_log, routes)
+                    .map(|r| {
+                        let id = r.identifier();
+                        if owner {
+                            order.push(id.clone());
+                        }
+                        (id, json!(r))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                (c.gateway.access_log, routes, order)
             })
             .unwrap_or_default()
     };
-    let (old_log, a) = map(before);
-    let (new_log, b) = map(after);
+    let (old_log, a, old_order) = map(before);
+    let (new_log, b, new_order) = map(after);
     let mut out = Vec::new();
     if old_log != new_log {
         out.push(json!({"before":{"access_log":old_log},"after":{"access_log":new_log}}));
+    }
+    // Deleting or appending rules preserves precedence. An insertion can
+    // preempt an existing rule even when no retained pair has moved.
+    let expected = old_order
+        .iter()
+        .filter(|id| b.contains_key(*id))
+        .chain(new_order.iter().filter(|id| !a.contains_key(*id)));
+    if expected.ne(&new_order) {
+        let order = |ids: &[String], routes: &BTreeMap<String, Value>| {
+            ids.iter()
+                .map(|id| json!({"id":id, "name":routes[id]["name"]}))
+                .collect::<Vec<_>>()
+        };
+        out.push(json!({
+            "before":{"route_order":order(&old_order, &a)},
+            "after":{"route_order":order(&new_order, &b)}
+        }));
     }
     for id in a.keys().chain(b.keys().filter(|i| !a.contains_key(*i))) {
         if a.get(id) != b.get(id) {

@@ -67,6 +67,11 @@ name="health"
 host="test.local"
 path="/"
 policy.status=204
+[[routes]]
+name="maintenance"
+host="test.local"
+path="/maintenance"
+policy.status=503
 ''')
     shutil.copy2(root / "deploy/reload", "reload")
     shutil.copyfile(previous or binary, "xabcio")
@@ -75,6 +80,10 @@ policy.status=204
         with open("xabcio", "ab") as f:
             f.write(b"previous test build\n")
     Path("xabcio").chmod(0o700)
+    if os.environ.get("XABCIO_TEST_SETCAP") == "1":
+        subprocess.run(["sudo", "-n", "/usr/sbin/setcap", "cap_net_bind_service=ep",
+                        str(remote.LIVE.resolve())], check=True)
+        assert remote.capability(remote.LIVE)
     units.mkdir(exist_ok=True, parents=True)
     for name, unit in (("control", remote.CONTROL), ("node", remote.NODE)):
         text = (root / f"deploy/xabcio-{name}.service").read_text()
@@ -101,6 +110,7 @@ def test(edge):
     wait_until(lambda: worker.fleet().get("control") == after["revision"])
     assert before["pid"] != after["pid"] and remote.pid(remote.CONTROL) != old
     assert after["digest"] == params["binary_sha"] and g.call(edge)[0] == 204
+    assert g.call(edge, "/maintenance")[0] == 503
     assert remote.digest(Path("xabcio.previous")) == before["digest"]
     assert any(p.stat().st_size for p in Path("backup").glob("*/xabcio.redb"))
     worker.inspect(control=True, lock=False)

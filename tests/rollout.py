@@ -5,16 +5,75 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 source = Path(__file__).resolve().parents[1] / "deploy/rollout"
 loader = importlib.machinery.SourceFileLoader("rollout", str(source))
 rollout = importlib.util.module_from_spec(importlib.util.spec_from_loader("rollout", loader))
 loader.exec_module(rollout)
+spec = importlib.util.spec_from_file_location("remote", source.with_name("remote.py"))
+remote = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(remote)
+
+
+class NodeHealthTest(unittest.TestCase):
+    def state(self, *health, same_binary=True, **counts):
+        worker = remote.Worker.__new__(remote.Worker)
+        worker.port, worker.token, worker.promoted = 9080, "test", True
+        response = Mock(status=200)
+        routes = [dict(targets=[dict(addr="shared", health=h)], diagnostics=dict(gateway_5xx=0))
+                  for h in health]
+        routes.append(dict(targets=[], diagnostics=counts or dict(gateway_5xx=0)))
+        response.read.return_value = json.dumps(dict(pid=42, build="test", revision="1",
+                                                     source="config", routes=routes))
+        with patch.object(remote.http.client, "HTTPConnection") as client, \
+                patch.object(remote, "pid", return_value=42), \
+                patch.object(remote.os.path, "samefile", return_value=same_binary), \
+                patch.object(Path, "read_bytes", return_value=b"config"):
+            client.return_value.getresponse.return_value = response
+            return worker.state()
+
+    def test_shared_target_checked_before_counting(self):
+        self.assertEqual(self.state("up", "up")["targets"], 1)
+        for bad in ("pending", "down"):
+            for targets in (("up", bad), (bad, "up")):
+                with self.assertRaisesRegex(remote.Rejected, "unhealthy upstream"):
+                    self.state(*targets)
+
+    def test_only_configured_responses_are_expected(self):
+        self.state(gateway_5xx=3, configured_5xx=3)
+        for counts in [dict(gateway_5xx=1), dict(gateway_5xx=4, configured_5xx=3)]:
+            with self.assertRaisesRegex(remote.Rejected, "unexpected gateway 5xx"):
+                self.state(**counts)
+
+    def test_mismatched_running_image(self):
+        with self.assertRaisesRegex(remote.Rejected, "installed binary"):
+            self.state(same_binary=False)
+
+    def test_node_reports_its_own_executable(self):
+        installed = source.stat()
+        identity = dict(dev=installed.st_dev, ino=installed.st_ino)
+        with patch.object(remote, "LIVE", source):
+            self.assertTrue(remote.running_image_matches(dict(executable=identity)))
+            identity["ino"] += 1
+            self.assertFalse(remote.running_image_matches(dict(executable=identity)))
+
+    def test_legacy_image_fallback_is_limited_to_restricted_capable_nodes(self):
+        with patch.object(remote.os.path, "samefile", side_effect=PermissionError), \
+                patch.object(remote, "capability", return_value=b"cap") as capability, \
+                patch.object(remote, "run", return_value="xabcio 0.2.6") as version:
+            self.assertTrue(remote.running_image_matches(dict(pid=42, build="0.2.6")))
+            self.assertFalse(remote.running_image_matches(dict(pid=42, build="0.2.5")))
+            version.return_value = "xabcio 0.2.7"
+            self.assertFalse(remote.running_image_matches(dict(pid=42, build="0.2.7")))
+            capability.return_value = None
+            version.return_value = "xabcio 0.2.6"
+            self.assertFalse(remote.running_image_matches(dict(pid=42, build="0.2.6")))
 
 
 class RolloutTest(unittest.TestCase):

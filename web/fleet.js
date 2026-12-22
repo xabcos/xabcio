@@ -15,6 +15,7 @@ const fleet = (() => {
     events: ['事件', '最近的授权和配置操作'],
   };
   const changes = {
+    preview: ['变更预览', 'local'],
     applied: ['已生效', 'up'],
     applying: ['等待回执', 'pending'],
     cancelled: ['已取消', 'local'],
@@ -221,13 +222,13 @@ const fleet = (() => {
         compact(c.author),
         date(c.updated_at),
         badge(...status(c.status)),
-        btn(c.status === 'draft' ? '审核' : '详情', () => details(c.id)),
+        btn(c.status === 'draft' ? '审核' : '详情', async () => details(await request('changes/' + c.id))),
       ]),
       '暂无变更。提交路由或配置后，发布记录会显示在这里。',
     );
   }
-  async function details(id) {
-    const c = await request('changes/' + id);
+  function details(c) {
+    const { id } = c;
     $('changeTitle').textContent = label(c.node) + ' · ' + status(c.status)[0];
     $('changeInfo').textContent =
       '提交者 ' + compact(c.author) + '　执行者 ' + compact(c.operator) + '　' + date(c.updated_at);
@@ -235,11 +236,22 @@ const fleet = (() => {
     const diff = $('diff'),
       tools = $('changeTools');
     diff.replaceChildren();
-    if (!c.diff.length) diff.append(node('p', '', '仅配置文本或路由顺序有变化'));
+    if (!c.diff.length) diff.append(node('p', '', '未检测到字段差异'));
     for (const r of c.diff) {
       const block = node('section'),
         a = r.before || {},
         b = r.after || {};
+      if (a.route_order) {
+        const order = (side) => side.route_order.map((r) => r.name + ' (' + r.id + ')').join(' → ');
+        block.append(
+          node('h3', '', '路由顺序'),
+          node('small', '', '同优先级的规则按配置顺序匹配，先匹配的规则生效。'),
+          node('pre', 'removed', '− ' + order(a)),
+          node('pre', 'added', '+ ' + order(b)),
+        );
+        diff.append(block);
+        continue;
+      }
       block.append(node('h3', '', b.name || a.name || '网关'));
       for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
         if (k === 'id' || JSON.stringify(a[k]) === JSON.stringify(b[k])) continue;
@@ -477,7 +489,11 @@ const fleet = (() => {
         if (rule) p.rule = rule;
         else p.delete = true;
       } else p.source = args.source;
-      if (path === 'validate') return request('changes', { ...p, dry_run: true });
+      if (path === 'validate') {
+        const preview = await request('changes', { ...p, dry_run: true });
+        if (preview.diff.some((r) => r.before?.route_order)) details(preview);
+        return preview;
+      }
       const d = await request('changes', p);
       if (!canPublish()) {
         note('草稿已提交，等待 Owner 审核');

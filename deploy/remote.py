@@ -56,6 +56,19 @@ def capability(path):
         return os.getxattr(path, "security.capability")
 
 
+def running_image_matches(data):
+    if "executable" in data:
+        installed = LIVE.stat()
+        return data["executable"] == dict(dev=installed.st_dev, ino=installed.st_ino)
+    try:
+        return os.path.samefile(f"/proc/{data['pid']}/exe", LIVE)
+    except PermissionError:
+        # Older Nodes with file capabilities cannot report their inode.
+        version = tuple(map(int, data["build"].split(".")))
+        return (version < (0, 2, 7) and bool(capability(LIVE))
+                and run(str(LIVE.resolve()), "--version") == f"xabcio {data['build']}")
+
+
 def prepare_capability(path, method):
     if capability(LIVE):
         if method == "docker":
@@ -124,13 +137,19 @@ class Worker:
         finally:
             conn.close()
         require(data["pid"] == pid(NODE), "systemd and admin PID differ")
+        require(running_image_matches(data),
+                "running Node differs from the installed binary")
         require(data["source"].encode() == Path("xabcio.toml").read_bytes(),
                 "disk configuration differs from the running snapshot")
-        targets = {t["addr"]: t["health"] for r in data["routes"] for t in r["targets"]}
-        require(all(v == "up" for v in targets.values()), "unhealthy upstream")
-        if self.promoted:
-            require(not any(r["diagnostics"]["gateway_5xx"] for r in data["routes"]),
-                    "new Node reported gateway 5xx")
+        targets = set()
+        for route in data["routes"]:
+            for target in route["targets"]:
+                require(target["health"] == "up", "unhealthy upstream")
+                targets.add(target["addr"])
+            if self.promoted:
+                counts = route["diagnostics"]
+                require(counts["gateway_5xx"] == counts.get("configured_5xx", 0),
+                        "new Node reported unexpected gateway 5xx")
         return dict(pid=data["pid"], build=data["build"], revision=data["revision"],
                     routes=len(data["routes"]), targets=len(targets), digest=digest(LIVE))
 
@@ -166,7 +185,7 @@ class Worker:
             procs = Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.procs"
             if group and procs.exists():
                 require(procs.read_text().split() == [str(self.before["pid"])],
-                        "previous Node is still draining")
+                        "wait for the previous Node to finish draining before another handoff")
         if self.control:
             require(Path("data/xabcio.redb").is_file(), "expected default Control database")
         self.tmp = tempfile.TemporaryDirectory(dir="run", prefix="rollout-")

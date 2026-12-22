@@ -14,7 +14,7 @@
 
     {"node":"ID","revision":"CURRENT","route_id":"ROUTE","patch":{"timeout_secs":120},"dry_run":true}
 
-4. 向用户说明影响的节点、域名和差异。需要保留草稿时将 dry_run 改为 false。新建使用 rule，删除使用 route_id 和 delete=true。一次只提交一个节点的一个操作。未获授权时停在草稿。Editor 可提交草稿，Operator 可发布自己的草稿，Owner 可审核。Viewer 仅可读。
+4. 向用户说明影响的节点、域名和差异。Owner 预览若包含 `before.route_order` 和 `after.route_order`，请按 ID 和名称核对调序与插入位置。同优先级的重叠规则由排在前面的规则处理。需要保留草稿时将 dry_run 改为 false。新建使用 rule，删除使用 route_id 和 delete=true。一次只提交一个节点的一个操作。未获授权时停在草稿。Editor 可提交草稿，Operator 可发布自己的草稿，Owner 可审核。Viewer 仅可读。
 5. 经授权后调用 `POST /api/changes/{id}/apply`。以 `GET /api/changes/{id}` 的状态和重新读取的路由为准。仅 applied 代表已生效。回滚需要明确授权，调用 `POST /api/deployments/{id}/rollback`，请求体传当前 revision。仅当节点仍运行该配置时可回滚。
 6. 401 检查密钥，403 禁止越权，409 重新读取并预览，422 修正配置，503 查看节点和发布记录。超时后先查原变更，切勿重新创建发布。
 
@@ -24,7 +24,7 @@
 - Read `GET /api/nodes`, then `GET /api/routes?node=ID`. Use the returned revision and stable route ID. Metrics and certificates accept the same node filter. Metrics include up to 24 in-memory hourly buckets per route. Check seconds of coverage, not just counts. Timestamps are Unix seconds.
 - Check `GET /api/stats?node=ID` for active requests. Optional route diagnostics report current SSE/101 streams and cumulative 429 and 5xx by response source. no_response means no recorded status. Missing diagnostics are unavailable. Counters reset on Node restart or route removal.
 - Only the owner can change `gateway.access_log` through a full TOML proposal. Keep booleans until both Control and Node support 0.2.6. Modes are "off", "errors" (429, 5xx or no recorded status) and "all". Counters are independent.
-- Preview one change with `POST /api/changes` and dry_run=true as above. Review its diff and scope. Set dry_run=false to save a draft. Viewers read, editors propose, operators can apply their own drafts, and the owner reviews. Do not apply or roll back without authorization.
+- Preview one change with `POST /api/changes` and dry_run=true as above. Review its diff and scope. Owners should check rule order and insertion positions by ID and name in `before.route_order` and `after.route_order` when present. The first matching route wins a priority tie. Set dry_run=false to save a draft. Viewers read, editors propose, operators can apply their own drafts, and the owner reviews. Do not apply or roll back without authorization.
 - Apply via `POST /api/changes/{id}/apply`. Check `GET /api/changes/{id}` and actual node state. Only applied confirms success. On 409 refresh and preview again. On timeout or 503 check the original change before retrying. Rollback requires the current revision and an unchanged deployed configuration.
 
 ## API
