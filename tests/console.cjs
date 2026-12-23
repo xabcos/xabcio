@@ -35,6 +35,14 @@ const fs = require('node:fs');
       .waitFor();
     await fit();
   }
+  async function checkColumns(zh, en) {
+    const headers = page.locator('#panel th');
+    assert.deepEqual(await headers.allTextContents(), zh);
+    assert.equal(await page.locator('#panel tbody tr:first-child td').count(), zh.length);
+    await page.click('header .language');
+    assert.deepEqual(await headers.allTextContents(), en);
+    await page.click('header .language');
+  }
   async function mobileNavigation() {
     const input = await context.newCDPSession(page);
     const strip = page.locator('nav');
@@ -249,6 +257,10 @@ const fs = require('node:fs');
     await page.click('#auth .language');
     assert.equal(await page.getAttribute('html', 'lang'), 'en');
     assert.match(await page.title(), /Traffic Gateway/);
+    assert.equal(
+      await page.evaluate(() => problem('services/edge-1.toml · 请检查 api_v2 的 domains')),
+      'services/edge-1.toml · Check the domains for service “api_v2”.',
+    );
     await page.fill('#token', 'invalid');
     await page.click('#access button');
     await page.waitForSelector('#authError:not(:empty)');
@@ -293,6 +305,10 @@ const fs = require('node:fs');
       await page.click('#theme');
     }
     await go('nodes');
+    await checkColumns(
+      ['节点', '连接', '程序版本', '工作线程', '运行时间'],
+      ['Node', 'Connection', 'Version', 'Worker threads', 'Uptime'],
+    );
     await go('certificates');
     await page.locator('#panel').getByText(domain).waitFor();
     const certs = '**/api/certificates?node=alpha';
@@ -333,10 +349,11 @@ const fs = require('node:fs');
     const created = page.waitForResponse((r) => r.url() === url + 'api/keys' && r.request().method() === 'POST');
     await page.click('#keyForm .primary');
     await page.waitForSelector('#agentPrompt');
-    const { token: operator } = await (await created).json();
+    const { key, token: operator } = await (await created).json();
     assert(operator.startsWith('xio_'));
     await copyForAgent(operator);
     await page.locator('#panel').getByText('智能授权').waitFor();
+    assert.equal(await page.textContent('#panel tbody td:first-child small'), key.id.slice(-8));
     await page.click('#logout');
     await page.waitForSelector('#remember');
     await page.uncheck('#remember');
@@ -369,6 +386,8 @@ const fs = require('node:fs');
     await page.locator('#rows [aria-expanded]').waitFor({ state: 'hidden' });
     await submitRoute('http://');
     await page.locator('#panel').getByText('待 Owner 审核').waitFor();
+    const changes = await page.locator('#panel tbody td:first-child').allTextContents();
+    assert.deepEqual(new Set(changes), new Set(['配置发布', '回滚']));
     await page.getByRole('button', { name: '审核' }).click();
     await page.locator('#diff').getByText(/仅通过静态检查/).waitFor();
     assert(!(await page.isVisible('#changeTools .primary')));
@@ -395,6 +414,7 @@ const fs = require('node:fs');
     assert.equal(await page.locator('#panel').getByText('Browser QA').count(), 0);
     await go('events');
     await page.locator('#panel').getByText('撤销密钥').waitFor();
+    await checkColumns(['时间', '操作', '执行者', '节点'], ['Time', 'Action', 'Actor', 'Node']);
     await go('routes');
     await page.click('#diagnostics summary');
     await page.locator('#breakdown td[data-label="上游 429"]', { hasText: /^1$/ }).waitFor();

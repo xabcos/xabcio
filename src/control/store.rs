@@ -30,6 +30,21 @@ pub fn id() -> String {
         .as_micros();
     format!("{ts:016x}{}", random::<8>())
 }
+fn record_event(
+    txn: &redb::WriteTransaction,
+    key: &str,
+    action: &str,
+    actor: &str,
+    node: &str,
+    at: u64,
+) -> Result<()> {
+    let event =
+        serde_json::to_vec(&json!({"id":key,"action":action,"actor":actor,"node":node,"at":at}))?;
+    txn.open_table(EVENTS)?
+        .insert(id().as_str(), event.as_slice())?;
+    Ok(())
+}
+
 pub struct Store(Database);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -87,11 +102,7 @@ impl Store {
                 .retain(|_, (_, key, _)| key != key_id)?;
             let at = now();
             key.revoked_at = Some(at);
-            let event = serde_json::to_vec(
-                &json!({"id":key_id,"action":"key.revoked","actor":actor,"node":"","at":at}),
-            )?;
-            txn.open_table(EVENTS)?
-                .insert(id().as_str(), event.as_slice())?;
+            record_event(&txn, key_id, "key.revoked", actor, "", at)?;
             txn.commit()?;
             Ok(Some(key))
         })
@@ -153,9 +164,6 @@ impl Store {
         let view = serde_json::to_vec(&r.view())?;
         let ref_id = serde_json::to_vec(key)?;
         let node = r.node.as_str();
-        let event = serde_json::to_vec(
-            &json!({"id":key,"action":format!("change.{}",r.status),"actor":actor,"node":node,"at":now()}),
-        )?;
         tokio::task::block_in_place(|| -> Result<()> {
             let txn = self.0.begin_write()?;
             txn.open_table(CHANGES)?.insert(key, data.as_slice())?;
@@ -172,8 +180,14 @@ impl Store {
                 }
                 _ => {}
             }
-            txn.open_table(EVENTS)?
-                .insert(id().as_str(), event.as_slice())?;
+            record_event(
+                &txn,
+                key,
+                &format!("change.{}", r.status),
+                actor,
+                node,
+                now(),
+            )?;
             txn.commit()?;
             Ok(())
         })
@@ -183,21 +197,15 @@ impl Store {
         table: Table,
         key: &str,
         value: &impl Serialize,
-        action: &str,
-        actor: &str,
-        node: &str,
+        audit: Option<(&str, &str, &str)>,
     ) -> Result<()> {
         let data = serde_json::to_vec(value)?;
-        let event = serde_json::to_vec(
-            &json!({"id":key,"action":action,"actor":actor,"node":node,"at":now()}),
-        )?;
         // The manager uses a multi-thread Tokio runtime. Never block the proxy or a node heartbeat on fsync.
         tokio::task::block_in_place(|| -> Result<()> {
             let txn = self.0.begin_write()?;
             txn.open_table(table)?.insert(key, data.as_slice())?;
-            if !action.is_empty() {
-                txn.open_table(EVENTS)?
-                    .insert(id().as_str(), event.as_slice())?;
+            if let Some((action, actor, node)) = audit {
+                record_event(&txn, key, action, actor, node, now())?;
             }
             txn.commit()?;
             Ok(())
@@ -221,12 +229,12 @@ mod tests {
         };
         let until = now() + 3600;
         for key in ["live", "legacy", "remove"] {
-            db.record(KEYS, key, &grant(key), "key.created", "owner", "")?;
+            db.record(KEYS, key, &grant(key), Some(("key.created", "owner", "")))?;
             assert!(db.set_session(key, Some((until, key, "digest")))?);
         }
         let mut old = grant("legacy");
         old["revoked_at"] = json!(now());
-        db.record(KEYS, "legacy", &old, "key.revoked", "owner", "")?;
+        db.record(KEYS, "legacy", &old, Some(("key.revoked", "owner", "")))?;
         drop(db);
 
         let db = Store::open(&path)?;

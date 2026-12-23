@@ -241,18 +241,11 @@ impl Hub {
                     .as_str()
                     .ok_or_else(|| bad("缺少 revision"))?
                     .to_owned();
-                let s = n.rpc(Command::Reload { revision }).await?;
-                self.db
-                    .record(
-                        NODES,
-                        &n.id,
-                        &json!({"revision":s["revision"],"at":crate::wire::now()}),
-                        "node.reload",
-                        &k.id,
-                        &n.id,
-                    )
-                    .map_err(internal)?;
-                Ok(s)
+                n.rpc(Command::Reload {
+                    revision,
+                    actor: k.id,
+                })
+                .await
             }
             (_, ["keys"]) => self.keys(&k, &c, None),
             (_, ["keys", id]) => self.keys(&k, &c, Some(id)),

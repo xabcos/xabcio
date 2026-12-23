@@ -281,7 +281,7 @@ impl Hub {
                     revoked_at: None,
                 };
                 self.db
-                    .record(KEYS, &key.id, &key, "key.created", &actor.id, "")
+                    .record(KEYS, &key.id, &key, Some(("key.created", &actor.id, "")))
                     .map_err(internal)?;
                 Ok(json!({"key":key.public(),"token":token}))
             }

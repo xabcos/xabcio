@@ -968,9 +968,6 @@ dialog textarea {
     padding: 12px 18px;
     position: relative;
   }
-  .traffic > div > small {
-    display: none;
-  }
   #trend {
     position: absolute;
     right: 18px;

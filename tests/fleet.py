@@ -583,8 +583,20 @@ policy.status=204
         api("/api/changes/" + a["id"], key=viewer, status=404)
         api("/api/changes/" + a["id"] + "/apply", {}, key=op, status=404)
         self.upstreams(grant, viewer, op)
+        current = api("/api/state?node=gamma")
+        reload = "/api/reload?node=gamma"
+        api(reload, {"revision": current["revision"]}, key=op, status=403)
+        reloaded = api(reload, {"revision": current["revision"]})
+        assert reloaded["revision"] != current["revision"]
+        api(reload, {"revision": current["revision"]}, status=409)
+        events = [e for e in api("/api/events?node=gamma") if e["action"] == "node.reload"]
+        assert len(events) == 1 and events[0]["actor"] == "owner" and events[0]["id"] == "gamma"
         self.stop("gamma")
         self.wait(2)
+        offline = next(n for n in api("/api/nodes") if n["id"] == "gamma")
+        assert offline["last_report"]["revision"] == reloaded["revision"]
+        assert offline["last_report"]["build"] == reloaded["build"]
+        print("reload · audit · offline node version · OK", flush=True)
         api("/api/state?node=gamma", status=503)
         for n in ("alpha", "beta"):
             self.traffic(n)

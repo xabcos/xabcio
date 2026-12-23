@@ -97,7 +97,7 @@ impl Agent {
             }
             Command::Validate { revision, source } => ("validate", revision, Some(source)),
             Command::Publish { revision, source } => ("publish", revision, Some(source)),
-            Command::Reload { revision } => ("reload", revision, None),
+            Command::Reload { revision, .. } => ("reload", revision, None),
         };
         // The same validation, compare-and-swap and atomic file replacement as standalone.
         let engine = self.engine.clone();

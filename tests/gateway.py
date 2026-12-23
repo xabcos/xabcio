@@ -460,7 +460,11 @@ def checks():
     assert resp.read() == b"B"
     conn.close()
     assert manage("config", source=source, revision=rev)[0] == 409
-    code, restored = manage("rollback", revision=published["revision"])
+    # Reloading unchanged content must retain the previous rollback target.
+    code, reloaded = manage("reload", revision=published["revision"])
+    assert code == 200 and reloaded["rollback"]
+    assert manage("rollback", revision=published["revision"])[0] == 409
+    code, restored = manage("rollback", revision=reloaded["revision"])
     assert code == 200 and restored["gateway"]["access_log"] == "errors"
     assert stats()["diagnostics"]["streams"] == 0
     assert stats()["diagnostics"]["upstream_429"] == 1

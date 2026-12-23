@@ -51,13 +51,10 @@ const i18n = (() => {
     '连接': 'Connection',
     '查看路由': 'View routes',
     '暂无已登记的节点': 'No nodes registered.',
-    '连接、版本和当前生效的路由': 'Connection status, software versions and active configurations',
+    '各节点的连接状态与运行信息': 'Connection status and runtime details for each node',
     '程序版本': 'Version',
     '工作线程': 'Worker threads',
     '运行时间': 'Uptime',
-    '生效版本': 'Config revision',
-    '当前': 'Active',
-    '上次': 'Last seen',
     '这里显示已加载的证书。请在对应节点续期或移除。': 'Renew or remove each TLS certificate on the node that serves it.',
     '域名': 'Domain',
     '用途': 'Usage',
@@ -282,7 +279,6 @@ const i18n = (() => {
     '时间': 'Time',
     '操作': 'Action',
     '执行者': 'Actor',
-    '对象 ID': 'Object ID',
     '重载配置': 'Configuration reloaded',
     '提交上游审核': 'Upstream review requested',
     '开始发布': 'Deployment started',
@@ -362,6 +358,8 @@ const i18n = (() => {
     '尚未收到节点回执，请查询变更状态': 'The node has not confirmed the deployment. Check the change status.',
     '节点离线或连接超时，请检查实际生效版本': 'Node offline or connection timed out. Check the active revision.',
     '服务清单不可用，请联系 Owner 检查节点清单': 'Service discovery unavailable. Ask an owner to check the service list for this node.',
+    '文件不能超过 256 KiB': 'File size cannot exceed 256 KiB.',
+    '服务名限 1 至 64 个英文字母、数字、下划线或连字符': 'Use 1–64 letters, digits, underscores or hyphens for service names.',
     '配置不能超过 256 KiB': 'Configuration cannot exceed 256 KiB.',
     '管理地址必须是回环地址，例如 127.0.0.1:9080': 'The admin listener must use a loopback address such as 127.0.0.1:9080.',
     '流量端口和管理端口必须非零且不同': 'Traffic and admin ports must be distinct and nonzero.',
@@ -385,6 +383,9 @@ const i18n = (() => {
 
   // Translate only known message templates. Keep names, addresses and parser details verbatim.
   const errors = [
+    [/^请检查第 (\d+) 行附近的 TOML 和必填字段$/, 'Check the TOML syntax and required fields near line $1.'],
+    [/^请检查 ([\w-]+) 的 domains$/, 'Check the domains for service “$1”.'],
+    [/^([\w-]+) 需要 1 至 64 个不重复的完整上游地址$/, 'Specify 1–64 unique upstream addresses (host:port) for service “$1”.'],
     [/^请求失败 (\d+)$/, 'Request failed (HTTP $1).'],
     [/^上游地址「(.*)」无效，需要 主机:端口$/, 'Invalid upstream “$1”. Expected host:port.'],
     [/^路由名称为空、重复或过长「(.*)」$/, 'Route name “$1” is empty, duplicated or too long.'],
@@ -418,10 +419,12 @@ const i18n = (() => {
 
   function problem(message) {
     if (!isEnglish() || !message) return message;
+    const prefix = message.match(/^services\/[\w-]+\.toml · /)?.[0] || '';
+    const detail = message.slice(prefix.length);
     for (const [pattern, replacement] of errors) {
-      if (pattern.test(message)) return message.replace(pattern, replacement);
+      if (pattern.test(detail)) return prefix + detail.replace(pattern, replacement);
     }
-    return tr(message);
+    return prefix + tr(detail);
   }
 
   // Capture only the original HTML, before the console inserts any runtime data.

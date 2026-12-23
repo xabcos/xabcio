@@ -217,7 +217,13 @@ impl Hub {
                         "revision":revision, "build":r.data["build"], "at":now(),
                         "name":node.name, "routes":cfg.routes.len()
                     });
-                    self.db.record(NODES, &node.id, &metadata, "", "", "")?;
+                    let audit = match &cmd {
+                        Command::Reload { actor, .. } => {
+                            Some(("node.reload", actor.as_str(), node.id.as_str()))
+                        }
+                        _ => None,
+                    };
+                    self.db.record(NODES, &node.id, &metadata, audit)?;
                     self.reconcile(node, &r.data)?;
                     let report = Arc::new(r.data.take());
                     *node.link.lock().unwrap() = Some(Link {
@@ -267,6 +273,7 @@ mod tests {
         tx.send((
             Command::Reload {
                 revision: "old".into(),
+                actor: "owner".into(),
             },
             reply,
         ))
@@ -274,7 +281,10 @@ mod tests {
         .unwrap();
         drop(tx);
         let (cmd, reply) = next_rpc(&mut rx).await.unwrap();
-        assert!(matches!(cmd, Command::Reload { .. }));
+        assert_eq!(
+            serde_json::to_value(cmd).unwrap(),
+            json!({"op":"reload","revision":"old"})
+        );
         reply.send(Answer::ok(Value::Null)).unwrap();
         assert_eq!(waiting.await.unwrap().code, 200);
         assert!(next_rpc(&mut rx).await.is_none());

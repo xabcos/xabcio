@@ -282,15 +282,14 @@ impl Control {
             return Answer::error(409, "运行配置已更新，请先载入最新版本");
         }
         let candidate = match op {
-            "reload" => read(&self.path),
+            "reload" => read(&self.path).map(Arc::from),
             "rollback" => old
                 .previous
-                .as_ref()
-                .map(|x| x.to_string())
+                .clone()
                 .ok_or_else(|| "没有可回退的版本".into()),
             _ => match (change.source, change.edit) {
-                (Some(src), None) => Ok(src),
-                (None, Some(edit)) => edit.apply(&old.source),
+                (Some(src), None) => Ok(src.into()),
+                (None, Some(edit)) => edit.apply(&old.source).map(Arc::from),
                 _ => Err("请提交一份完整的 TOML 或一项路由变更".into()),
             },
         };
@@ -298,8 +297,7 @@ impl Control {
             Ok(s) => s,
             Err(e) => return Answer::error(400, &e),
         };
-        let mut next = match Snapshot::build(source.into(), Some(&old), self.path.parent().unwrap())
-        {
+        let mut next = match Snapshot::build(source, Some(&old), self.path.parent().unwrap()) {
             Ok(s) => s,
             Err(e) => return Answer::error(422, &e),
         };

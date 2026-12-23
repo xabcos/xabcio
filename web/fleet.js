@@ -10,7 +10,7 @@ const fleet = (() => {
     last = 0;
   const pages = {
     overview: ['网关概览', '所有在线节点的实时流量与运行状态'],
-    nodes: ['节点', '连接、版本和当前生效的路由'],
+    nodes: ['节点', '各节点的连接状态与运行信息'],
     certificates: ['证书', '这里显示已加载的证书。请在对应节点续期或移除。'],
     deployments: ['发布', '审核变更，查看发布结果或恢复上一份配置'],
     keys: ['管理密钥', '为每个 Agent 单独授权，密钥仅在创建时可复制'],
@@ -164,18 +164,14 @@ const fleet = (() => {
   }
   function inventory() {
     return table(
-      ['节点', '连接', '程序版本', '工作线程', '运行时间', '生效版本'],
-      nodes.map((n) => {
-        const rev = n.revision || n.last_report?.revision;
-        return [
-          cell(n.name, n.id),
-          connection(n),
-          n.build || n.last_report?.build || '—',
-          n.workers,
-          n.online ? uptime(n.uptime) : '—',
-          rev ? cell((n.online ? tr('当前') : tr('上次')) + ' · ' + rev.slice(-9), '') : '—',
-        ];
-      }),
+      ['节点', '连接', '程序版本', '工作线程', '运行时间'],
+      nodes.map((n) => [
+        cell(n.name, n.id),
+        connection(n),
+        n.build || n.last_report?.build || '—',
+        n.workers,
+        n.online ? uptime(n.uptime) : '—',
+      ]),
       '暂无已登记的节点',
     );
   }
@@ -224,7 +220,7 @@ const fleet = (() => {
     return table(
       ['变更', '节点', '提交者', '更新时间', '状态', ''],
       items.map((c) => [
-        cell(c.rollback_of ? tr('回滚') : tr('配置发布'), compact(c.id)),
+        cell(c.rollback_of ? tr('回滚') : tr('配置发布')),
         label(c.node),
         compact(c.author),
         date(c.updated_at),
@@ -444,13 +440,12 @@ const fleet = (() => {
       'change.conflict': '版本冲突',
     };
     return table(
-      ['时间', '操作', '执行者', '节点', '对象 ID'],
+      ['时间', '操作', '执行者', '节点'],
       list.map((e) => [
         date(e.at),
         i18n.event(captions[e.action]) || e.action,
         compact(e.actor),
         label(e.node) || '—',
-        compact(e.id),
       ]),
       '暂无操作记录',
     );

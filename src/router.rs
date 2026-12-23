@@ -526,6 +526,14 @@ policy.status = 200
     #[test]
     fn table_edit_preserves_handwritten_policy_and_comments() {
         let mut rule = build(BASE).unwrap().routes[1].rule.clone();
+        assert!(
+            Edit {
+                index: Some(1),
+                rule: Some(rule.clone()),
+            }
+            .apply(BASE)
+            .is_err()
+        );
         rule.policy = Default::default();
         rule.aliases.clear();
         rule.timeout_secs = 120;

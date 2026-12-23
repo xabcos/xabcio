@@ -294,9 +294,6 @@ impl Edit {
             }
             let fields = toml_edit::ser::to_document(&rule).map_err(|e| e.to_string())?;
             for (key, item) in fields.iter() {
-                if key == "policy" {
-                    continue;
-                }
                 if let Some(old) = row.get_mut(key).and_then(Item::as_value_mut) {
                     if let Some(v) = item.as_value() {
                         let decor = old.decor().clone();

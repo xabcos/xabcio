@@ -46,10 +46,23 @@ impl Answer {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    Poll { revision: String },
-    Validate { revision: String, source: String },
-    Publish { revision: String, source: String },
-    Reload { revision: String },
+    Poll {
+        revision: String,
+    },
+    Validate {
+        revision: String,
+        source: String,
+    },
+    Publish {
+        revision: String,
+        source: String,
+    },
+    Reload {
+        revision: String,
+        // Control commits the audit event with the node's report. Never send the actor.
+        #[serde(skip)]
+        actor: String,
+    },
 }
 pub async fn recv<T: DeserializeOwned>(s: &mut (impl AsyncRead + Unpin)) -> Result<T> {
     let n = s.read_u32().await? as usize;
