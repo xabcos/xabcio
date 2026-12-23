@@ -19,7 +19,6 @@ const i18n = (() => {
     '正在连接': 'Connecting',
     '运行中': 'Running',
     '未连接': 'Disconnected',
-    'GitHub 仓库': 'GitHub repository',
     '切换主题': 'Toggle theme',
     '退出管理': 'Sign out',
     '连接到 𝐗𝐀𝐁𝐂𝐈𝐎': 'Sign in to 𝐗𝐀𝐁𝐂𝐈𝐎',

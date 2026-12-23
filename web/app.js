@@ -10,7 +10,6 @@ const icons = {
   close: 'M6 6l12 12M6 18 18 6',
   check: 'M4 12l5 5L20 6',
   undo: 'M9 5 3 11l6 6M3 11h11a6 6 0 0 1 6 6v2',
-  github: 'M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22',
   moon: 'M21 14A9.5 9.5 0 0 1 10 3a9 9 0 1 0 11 11Z',
   sun: 'M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
   trash: 'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7',
@@ -307,19 +306,22 @@ function drawTable(event) {
       ? tr('当前授权范围内没有路由')
       : tr('还没有路由，点击「新建路由」连接第一个上游。');
 }
-function chart(total, reset) {
+function sample(total, reset) {
   const now = performance.now() / 1000;
   if (reset) samples = [];
   const last = samples.at(-1);
   if (last && now - last.t < 0.5) return;
-  const rate = last ? Math.max(0, (total - last.total) / (now - last.t)) : 0;
-  $('rate').textContent = last ? rate.toFixed(rate >= 100 ? 0 : 1) : '—';
+  const rate = last ? Math.max(0, (total - last.total) / (now - last.t)) : null;
   samples = samples.filter((s) => s.t > now - 60);
   samples.push({ t: now, rate, total });
-  const scale = 33 / Math.max(1, ...samples.map((s) => s.rate));
+}
+function chart() {
+  const { t: now, rate } = samples.at(-1);
+  $('rate').textContent = rate == null ? '—' : rate.toFixed(rate >= 100 ? 0 : 1);
+  const scale = 33 / Math.max(1, ...samples.map((s) => s.rate ?? 0));
   const points = samples.map((s) => [
     (176 - (now - s.t) * 2.86).toFixed(2),
-    (38 - s.rate * scale).toFixed(2),
+    (38 - (s.rate ?? 0) * scale).toFixed(2),
   ]);
   const d = 'M' + points.map((p) => p.join(' ')).join(' L');
   $('area').setAttribute('d', d + ' V42 H' + points[0][0] + ' Z');
@@ -337,28 +339,36 @@ function uptime(t = 0) {
 }
 function metrics(reset) {
   const total = (field) => state.routes.reduce((a, r) => a + r[field], 0);
+  const requests = total('requests');
+  if (reset !== undefined) sample(requests, reset);
+  // Keep the traffic history and revision checks live while editing TOML.
+  if ($('routes').hidden) return;
+  if (state.rebuildSites) {
+    state.sites = groupSites(state.routes, state.sites);
+    state.rebuildSites = false;
+    $('listeners').textContent = state.gateway
+      ? [state.gateway.listen, state.gateway.https].filter(Boolean).join('  /  ')
+      : state.node;
+    $('workers').textContent = tr('{0} 个工作线程', state.workers);
+  }
   const upstream = new Map(state.routes.flatMap((r) => r.targets.map((t) => [t.addr, t.health])));
   const up = [...upstream.values()].filter((s) => s === 'up').length;
   $('health').replaceChildren(String(up), node('small', '', ' / ' + upstream.size));
-  const requests = total('requests');
   $('requests').textContent = fmt(requests);
   $('inflight').textContent = fmt(total('active'));
   $('errors').textContent = fmt(total('failures'));
   fleet.diagnostics(state.routes);
   $('uptime').textContent = tr('已运行 {0}', uptime(state.uptime));
-  if (reset !== undefined) chart(requests, reset);
+  chart();
   drawTable();
 }
 function sync(data) {
   const changed = data.revision !== state?.revision;
-  state = { ...data, sites: groupSites(data.routes, state?.sites) };
+  state = { ...data, sites: state?.sites, rebuildSites: true };
   state.names = new Set(data.routes.map((r) => r.name.trim()));
   dirty = false;
   main.hidden = false;
   $('logout').hidden = !auth && !fleet.active;
-  $('listeners').textContent = data.gateway
-    ? [data.gateway.listen, data.gateway.https].filter(Boolean).join('  /  ')
-    : data.node;
   describeNode();
   $('raw').value = data.source ?? '';
   if (data.source != null) draft();
@@ -366,7 +376,6 @@ function sync(data) {
   metrics(changed);
 }
 function describeNode() {
-  $('workers').textContent = tr('{0} 个工作线程', state.workers);
   $('footer').textContent = '𝐗𝐀𝐁𝐂𝐈𝐎 · v' + state.build + ' · ' + tr('配置版本') + ' ' + state.version;
 }
 function connected(flag) {
@@ -395,9 +404,9 @@ async function refresh(force = false) {
       }
       const current = full ? next : await request(fleet.scoped('state'));
       if (dirty || saving || $('drawer').open || rev !== state?.revision || peer !== fleet.selected) return;
+      if (fleet.active && ['routes', 'config'].includes(fleet.page)) $(fleet.page).hidden = false;
       sync(current);
       if (fleet.active && !['routes', 'config'].includes(fleet.page)) fleet.navigate();
-      else if (fleet.active) $(fleet.page).hidden = false;
     } else {
       state.routes.forEach((r, i) => Object.assign(r, { diagnostics: null }, next.routes[i]));
       state.uptime = next.uptime;
@@ -676,6 +685,8 @@ $('logout').onclick = async () => {
 };
 function navigate() {
   fleet.navigate();
+  if (state && $('fleet').hidden) describeNode();
+  if (state && !$('routes').hidden) metrics();
   window.scrollTo(0, 0);
   if (fleet.active) refresh(true);
 }
@@ -739,7 +750,7 @@ i18n.onChange(() => {
   $('toast').hidden = true;
   if (!$('liveDot').classList.contains('pending')) connected($('liveDot').classList.contains('up'));
   if (state) {
-    state.sites = groupSites(state.routes, state.sites);
+    state.rebuildSites = true;
     describeNode();
     if (state.source != null) describeDraft();
     metrics();
@@ -750,27 +761,3 @@ fleet.init();
 navigate();
 refresh();
 setInterval(refresh, 2000);
-
-/*! Feather GitHub icon · https://github.com/feathericons/feather
-The MIT License (MIT)
-
-Copyright (c) 2013-2023 Cole Bemis
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-*/

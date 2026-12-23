@@ -43,6 +43,51 @@ const fs = require('node:fs');
     assert.deepEqual(await headers.allTextContents(), en);
     await page.click('header .language');
   }
+  async function overviewUpdates() {
+    const nodes = await page.evaluate(() => request('nodes'));
+    const row = page.locator('#panel tbody tr').first();
+    const button = row.getByRole('button');
+    await button.focus();
+    const url = '**/api/nodes';
+    const changed = nodes.map((n, i) => i ? { id: n.id, name: n.name, online: false } : {
+      ...n, requests: 12345, active: 2, failures: 1,
+    });
+    await page.route(url, (r) => r.fulfill({ json: changed }));
+    await page.evaluate(() => refresh(true));
+    await row.getByText('12,345').waitFor();
+    assert(await button.evaluate((el) => document.activeElement === el));
+    assert.deepEqual(await page.locator('#panel .totals strong').allTextContents(), ['1 / 3', '2', '12,345', '2', '1']);
+    assert.equal(await page.locator('#panel tbody button').count(), 1);
+    await page.click('header .language');
+    assert.equal(await page.locator('#panel .totals strong').nth(2).textContent(), '12,345');
+    await page.click('header .language');
+    changed.splice(1);
+    changed[0].name = 'Renamed';
+    await page.click('#sync');
+    await row.getByText('Renamed').waitFor();
+    assert.deepEqual(await page.locator('#peer option').allTextContents(), ['全部节点', 'Renamed']);
+    await page.selectOption('#peer', changed[0].id);
+    await page.locator('#caption').getByText(/Renamed/).waitFor();
+    await page.selectOption('#peer', '');
+    await page.locator('#caption').getByText(/所有在线节点/).waitFor();
+    await page.unroute(url);
+    await page.click('#sync');
+    await page.locator('#panel tbody button').nth(2).waitFor();
+  }
+  async function pollPage(tab, endpoint) {
+    await go(tab);
+    const calls = [];
+    const record = (r) => calls.push(new URL(r.url()).pathname);
+    page.on('request', record);
+    // Make the next periodic refresh due without waiting a full interval.
+    await page.evaluate(async () => {
+      const now = Date.now;
+      Date.now = () => now() + 11000;
+      try { await refresh(); } finally { Date.now = now; }
+    });
+    page.off('request', record);
+    assert.deepEqual(calls, ['/api/' + endpoint]);
+  }
   async function mobileNavigation() {
     const input = await context.newCDPSession(page);
     const strip = page.locator('nav');
@@ -59,6 +104,7 @@ const fs = require('node:fs');
     await page.setViewportSize({ width: 375, height: 780 });
     await input.send('Emulation.setTouchEmulationEnabled', { enabled: true });
     await current('overview');
+    assert.equal(await page.locator('footer').innerText(), '𝐗𝐀𝐁𝐂𝐈𝐎 · Control');
     const box = await strip.boundingBox();
     assert(box.y < 10 && box.height <= 60);
     await swipe(box.x + box.width - 12, box.y + box.height / 2, 24 - box.width);
@@ -89,6 +135,16 @@ const fs = require('node:fs');
     await current('config');
     const draft = (await page.inputValue('#raw')) + '\n# mobile draft';
     await page.fill('#raw', draft);
+    const mutations = await page.evaluate(async () => {
+      while (refreshing) await new Promise(requestAnimationFrame);
+      let changes = 0;
+      const observer = new MutationObserver((records) => { changes += records.length; });
+      observer.observe(document.getElementById('routes'), { subtree: true, childList: true, attributes: true });
+      await refresh(true);
+      observer.disconnect();
+      return changes;
+    });
+    assert.equal(mutations, 0);
     await page.click('header .language');
     assert.equal(await page.textContent('#draftState'), 'Unpublished changes');
     await fit();
@@ -105,6 +161,13 @@ const fs = require('node:fs');
     await swipe(270, 215, -150);
     await current('nodes');
     await go('config');
+    assert.equal(await page.inputValue('#raw'), draft);
+    assert.match(await page.textContent('#footer'), /配置版本/);
+    const stale = '**/api/stats?node=alpha';
+    await page.route(stale, (route) => route.fulfill({ json: { revision: 'changed' } }));
+    await page.evaluate(() => refresh(true));
+    await page.locator('#draftState').getByText(/已有新版本/).waitFor();
+    await page.unroute(stale);
     assert.equal(await page.inputValue('#raw'), draft);
     await page.click('#discard');
     await page.click('#confirmOk');
@@ -289,14 +352,10 @@ const fs = require('node:fs');
     await openBrowser();
     await page.waitForSelector('#panel tbody tr');
     assert(!(await page.isVisible('#auth')));
-    const github = page.getByRole('link', { name: 'GitHub 仓库' });
-    assert.equal(await github.getAttribute('href'), 'https://github.com/xabcos/xabcio');
-    assert.equal(await github.getAttribute('target'), '_blank');
-    assert((await github.getAttribute('rel')).includes('noopener'));
-    assert(await github.evaluate((el) => el.nextElementSibling.id === 'theme'));
-    const mark = github.locator('svg path');
-    assert(await mark.evaluate((path) => path.getTotalLength() > 0 && getComputedStyle(path).fill === 'none'));
+    assert.equal(await page.locator('header a[href*="github.com"]').count(), 0);
+    assert.equal(await page.locator('footer').innerText(), '𝐗𝐀𝐁𝐂𝐈𝐎 · Control');
     assert.equal(await page.locator('#panel tbody tr').count(), 3);
+    await overviewUpdates();
     await mobileNavigation();
     await shot('overview');
     if (process.env.SCREENSHOTS) {
@@ -325,7 +384,9 @@ const fs = require('node:fs');
     await page.locator('#panel tr', { hasText: 'soon.example' }).getByText('不足 1 天').waitFor();
     await page.locator('#panel tr', { hasText: 'expired.example' }).getByText('已过期').waitFor();
     await page.unroute(certs);
-    await go('keys');
+    await pollPage('events', 'events');
+    await pollPage('deployments', 'changes');
+    await pollPage('keys', 'keys');
     await page.click('header .language');
     assert.match(await page.textContent('#footer'), /Control$/);
     assert.equal(await page.textContent('#createKey'), 'Create key');
@@ -416,6 +477,13 @@ const fs = require('node:fs');
     await page.locator('#panel').getByText('撤销密钥').waitFor();
     await checkColumns(['时间', '操作', '执行者', '节点'], ['Time', 'Action', 'Actor', 'Node']);
     await go('routes');
+    assert.equal(await page.evaluate(() => {
+      const now = performance.now() / 1000;
+      samples = [{ t: now - 61, total: 0, rate: 0 }];
+      sample(610, false);
+      chart();
+      return document.getElementById('rate').textContent;
+    }), '10.0');
     await page.click('#diagnostics summary');
     await page.locator('#breakdown td[data-label="上游 429"]', { hasText: /^1$/ }).waitFor();
     assert.equal(await page.locator('#breakdown tr td[data-label="网关 429"]').textContent(), '0');

@@ -122,6 +122,23 @@ const fleet = (() => {
       );
     }
   }
+  function sameNodes(a, b) {
+    return a.length === b.length && a.every((n, i) => n.id === b[i].id && n.name === b[i].name);
+  }
+  function setNodes(list) {
+    const peer = $('peer');
+    if (!peer.length || !sameNodes(nodes, list)) {
+      peer.replaceChildren(new Option(tr('全部节点'), ''), ...list.map((n) => new Option(n.name, n.id)));
+      // A missing node must not silently redirect a filter or draft to another node.
+      if (selected && !list.some((n) => n.id === selected)) {
+        const missing = new Option(selected, selected);
+        missing.disabled = true;
+        peer.add(missing);
+      }
+      peer.value = selected;
+    }
+    nodes = list;
+  }
   function pick(id) {
     if (dirty && selected !== id) {
       $('peer').value = selected;
@@ -130,6 +147,7 @@ const fleet = (() => {
     }
     if (selected !== id) {
       state = null;
+      panel = null;
       selected = id;
       samples = [];
       $('raw').value = '';
@@ -138,29 +156,6 @@ const fleet = (() => {
     }
     last = 0;
     return true;
-  }
-  function showNodes(items) {
-    return table(
-      ['节点', '连接', '路由', '累计请求', '处理中', '5xx', ''],
-      items.map((n) => [
-        cell(n.name, n.id),
-        connection(n),
-        n.routes,
-        n.online ? fmt(n.requests) : '—',
-        n.active,
-        n.failures,
-        n.online
-          ? btn(
-              '查看路由',
-              () => {
-                if (pick(n.id)) location.hash = 'routes';
-              },
-              'plain',
-            )
-          : cell(tr('已断开')),
-      ]),
-      '暂无已登记的节点',
-    );
   }
   function inventory() {
     return table(
@@ -175,24 +170,60 @@ const fleet = (() => {
       '暂无已登记的节点',
     );
   }
+  // Keep each row and its focus while counters change. Only the affected
+  // node needs a new badge and action when its connection changes.
   function overview(items) {
-    const online = items.filter((n) => n.online);
-    const totals = (key) => fmt(online.reduce((v, n) => v + n[key], 0));
-    const metrics = node('div', 'metrics totals');
-    for (const [t, v] of [
-      [tr('在线节点'), online.length + ' / ' + items.length],
-      [tr('路由'), totals('routes')],
-      [tr('累计请求'), totals('requests')],
-      [tr('处理中'), totals('active')],
-      [tr('5xx 响应'), totals('failures')],
-    ]) {
-      const m = node('div');
-      m.append(node('span', '', t), node('strong', '', v));
-      metrics.append(m);
+    const fields = ['routes', 'requests', 'active', 'failures'];
+    let totals, rows;
+    function render() {
+      const metrics = node('div', 'metrics totals');
+      totals = ['在线节点', '路由', '累计请求', '处理中', '5xx 响应'].map((title) => {
+        const box = node('div'), value = node('strong');
+        box.append(node('span', '', tr(title)), value);
+        metrics.append(box);
+        return value;
+      });
+      const label = node('div', 'toolbar');
+      label.append(node('h2', '', tr('节点运行情况')));
+      rows = items.map((n) => ({
+        name: cell(n.name, n.id),
+        status: node('span'),
+        counts: fields.map(() => node('span')),
+        action: node('div'),
+      }));
+      update(items);
+      return [metrics, label, table(
+        ['节点', '连接', '路由', '累计请求', '处理中', '5xx', ''],
+        rows.map((r) => [r.name, r.status, ...r.counts, r.action]),
+        '暂无已登记的节点',
+      )];
     }
-    const label = node('div', 'toolbar');
-    label.append(node('h2', '', tr('节点运行情况')));
-    return [metrics, label, showNodes(items)];
+    function text(el, value) {
+      if (el.textContent !== value) el.textContent = value;
+    }
+    function update(next) {
+      if (!sameNodes(items, next)) return false;
+      items = next;
+      const sums = [0, 0, 0, 0, 0];
+      items.forEach((n, i) => {
+        const row = rows[i];
+        if (row.online !== n.online) {
+          row.online = n.online;
+          row.status.replaceChildren(connection(n));
+          row.action.replaceChildren(n.online ? btn('查看路由', () => {
+            if (pick(n.id)) location.hash = 'routes';
+          }, 'plain') : cell(tr('已断开')));
+        }
+        if (n.online) sums[0]++;
+        fields.forEach((key, j) => {
+          if (n.online) sums[j + 1] += n[key];
+          text(row.counts[j], n.online ? fmt(n[key]) : '—');
+        });
+      });
+      totals.forEach((el, i) => text(el, i ? fmt(sums[i]) : sums[0] + ' / ' + items.length));
+      return true;
+    }
+    return { render, update };
   }
   function validity(expires) {
     const remaining = expires * 1000 - Date.now();
@@ -498,11 +529,10 @@ const fleet = (() => {
     $('routesLink').textContent = tr('路由');
     $('configLink').textContent = tr('配置');
     if (pages[page]) describePage();
-    if (panel) $('panel').replaceChildren(...panel());
+    if (panel) $('panel').replaceChildren(...panel.render());
   }
   // Keep just the current page's data so a language change never issues a request.
   async function loadPage(at, items) {
-    if (at === 'overview') return () => overview(items);
     if (at === 'nodes') return () => [inventory()];
     if (at === 'certificates') return loadCertificates(items);
     const list = await request(at === 'deployments' ? scoped('changes') : at);
@@ -514,9 +544,8 @@ const fleet = (() => {
     if (initial) {
       user = await request('me');
       if (active()) {
-        nodes = await request('nodes');
+        setNodes(await request('nodes'));
         if (nodes.length === 1) selected = nodes[0].id;
-        $('peer').replaceChildren(new Option('', ''), ...nodes.map((n) => new Option(n.name, n.id)));
         document.body.classList.add('managed');
         document
           .querySelectorAll('[data-fleet]')
@@ -541,17 +570,23 @@ const fleet = (() => {
     }
     const at = page,
       filter = selected;
-    if (!force && Date.now() - last < (['overview', 'nodes'].includes(at) ? 1900 : 9500)) return false;
-    if (!initial) nodes = await request('nodes');
-    const items = nodes.filter((n) => !filter || filter === n.id);
-    const render = await loadPage(at, items);
-    if (page === at && selected === filter && user) {
-      panel = render;
-      describePage();
-      $('panel').replaceChildren(...panel());
-      connected(true);
-      last = Date.now();
+    const live = at === 'overview' || at === 'nodes';
+    if (!force && Date.now() - last < (live ? 1900 : 9500)) return false;
+    if (!initial && (force || live || at === 'certificates')) {
+      const list = await request('nodes');
+      if (page !== at || selected !== filter || !user) return false;
+      setNodes(list);
     }
+    const items = filter ? nodes.filter((n) => n.id === filter) : nodes;
+    if (!panel?.update?.(items)) {
+      const next = at === 'overview' ? overview(items) : { render: await loadPage(at, items) };
+      if (page !== at || selected !== filter || !user) return false;
+      panel = next;
+      describePage();
+      $('panel').replaceChildren(...panel.render());
+    }
+    connected(true);
+    last = Date.now();
     return false;
   }
   async function edit(path, args) {

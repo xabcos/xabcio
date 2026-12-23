@@ -188,8 +188,7 @@ nav,
 .editorHead,
 .editorFoot,
 .drawerHeader,
-.buttons,
-footer {
+.buttons {
   display: flex;
   align-items: center;
 }
@@ -294,8 +293,7 @@ nav a[aria-current]::after {
 .toolbar,
 .editorHead,
 .editorFoot,
-.drawerHeader,
-footer {
+.drawerHeader {
   justify-content: space-between;
 }
 .heading {
@@ -632,10 +630,6 @@ footer {
   padding: 22px 2px 38px;
   color: var(--dim);
   font-size: 12px;
-}
-footer span:last-child {
-  font-family: var(--mono);
-  font-size: 11px;
 }
 .editorHead,
 .editorFoot {
@@ -1073,9 +1067,6 @@ dialog textarea {
   .drawerHeader,
   .buttons {
     padding: 18px;
-  }
-  footer span:last-child {
-    display: none;
   }
 }
 
