@@ -23,7 +23,7 @@ deploy/rollout apply --target control
 deploy/rollout apply
 ```
 
-- `status` 只读取进程、版本、路由和上游健康，并与 Control 的在线记录核对。
+- `status` 只读检查目录权限、systemd 当前加载的服务、程序版本、路由和上游健康，并与 Control 的在线记录核对。
 - `plan` 默认下载当前 HEAD 在主分支成功通过 CI 的产物，按提交号缓存在 `target/releases/`。传输和校验过程会在每台目标机建立临时文件，结束时清理。预演不会创建 `xabcio.next` 或重载服务。
 - `apply` 自带完整预检。可先选一台观察，再执行全量操作。相同 SHA-256 的节点会跳过二进制交接。节点选择使用 ID，默认值 `all` 按清单顺序执行。
 - 已下载的可信发布包可用 `deploy/rollout plan --dist /path/to/dist` 检查，将 `plan` 换成 `apply` 即可部署。指定目录时由操作者核实来源，目录内至少有 `xabcio` 和格式为 `<SHA-256>  xabcio` 的 `SHA256SUMS`。本地校验摘要只能检测文件变化。
@@ -47,6 +47,16 @@ Actions 中的发布脚本只输出构建标识和整体结果，失败时说明
 
 使用[随附的用户级 systemd 服务](README.md#受管-node-热升级)，目录为 `~/0/xabcio`，需要 Python 3.9+、pidfd、可用的用户级 systemd 和可写的私有 `run/` 目录。服务使用标准文件名、`admin.env` 中的管理密钥和默认的 Control 套接字、数据库位置。检查主机上的 `reload` 与当前仓库一致。需升级脚本、配置格式或服务单元时先单独评估兼容性。
 
+各节点共用相同的运行目录结构。证书和配置按节点独立维护。源码、编译缓存和一次性迁移工具放在运行目录之外。
+
+| 用途 | 文件或目录 |
+|---|---|
+| 所有节点 | `xabcio`、`reload`、`xabcio.toml`、`node.toml`、`admin.env`、`run/` |
+| Control | `control.toml`、`data/xabcio.redb`、`run/control.sock`、`backup/` |
+| 按需配置 | `pki/`、`certs/`、证书续期和专用链路脚本 |
+
+运行目录、`run/` 及 Control 的 `data/`、`backup/` 应归服务用户所有并设为 0700，`admin.env` 设为 0600。`xabcio` 和 `reload` 使用可执行的普通文件，禁止组和其他用户写入。服务文件统一安装到 `~/.config/systemd/user/`。预检核对生效的工作目录、启动命令、环境文件、Node 重载与进程管理设置。可通过 systemd drop-in 补充节点专属依赖。
+
 若现有程序没有文件能力，发布时不会调用提权工具。若现有程序持有 `cap_net_bind_service=ep`，新程序必须保留相同能力。支持下列两种方式。
 
 - `sudo` 使用非交互式 `/usr/sbin/setcap`，由管理员预先配置授权。不要开放任意 sudo 命令。
@@ -69,6 +79,16 @@ Linux 上的受管 Node 从 0.2.7 起在本机 `/api/state` 报告自身可执�
 Control 主机先交接 Node。若 Control 仍运行旧程序，系统会短暂停止 Control、备份已关闭的 redb 到 `backup/rollout-*/` 并启动新 Control。此时管理接口会短暂不可用，Node 继续转发。切换时须保证新旧版本的控制协议、数据库与配置兼容。发布会等待先前在线的节点恢复，核对新配置版本并观察 3 秒。出现进程异常、上游不可达、非预设的网关 5xx 或回执不符时停止后续切换。
 
 从 0.2.7 开始，Node 本机 `/api/state` 会在有预设 5xx 响应时报告 `diagnostics.configured_5xx`。例如，维护页的 `policy.status = 503` 仍计入 `gateway_5xx`，发布检查只排除其中明确由配置返回的次数。旧版 Node 缺少该字段，检查仍按全部网关 5xx 执行。
+
+## 发布后清理
+
+`apply` 完成所选节点的交接与检查后，统一等待旧进程自然退出。整批共用 660 秒等待窗口，默认宽限期内新进程已接手流量。等待期间请保持发布终端连接。超时、节点状态变化或 Control 未确认版本时，发布流程会在清理前停止。清理不会终止连接、重启进程或自动回滚。
+
+- 仅删除本次交接产生且文件身份和 SHA-256 均与原程序一致的 `xabcio.previous`。跳过交接时保留已有回退文件。
+- 只有新建并确认 Control 快照的发布才会轮转快照。`backup/rollout-YYYYMMDD-HHMMSS/` 为发布流程专用，保留最近两份。仅处理归服务用户所有、权限私有、只含一个非空独立文件 `xabcio.redb` 的目录。其他归档请使用不同的名称。
+- 清理逐台执行。中途失败时，已完成的清理不会撤销。手动执行 `systemctl --user reload` 不会触发这一步。
+
+## 回退
 
 发布中途失败时，已交接的节点会保留当前版本。先运行 `deploy/rollout status`，结合主机上的 `journalctl --user -u xabcio-node -u xabcio-control` 确认结果。不要盲目重启 Node。要回退时，在工作流中明确填写此前成功的兼容版本 SHA，或在本机执行以下命令。
 

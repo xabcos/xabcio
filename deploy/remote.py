@@ -16,6 +16,8 @@ from pathlib import Path
 
 LIVE = Path("xabcio")
 NEXT = Path("xabcio.next")
+PREVIOUS = Path("xabcio.previous")
+SNAPSHOT = "rollout-%Y%m%d-%H%M%S"
 NODE = "xabcio-node.service"
 CONTROL = "xabcio-control.service"
 
@@ -51,6 +53,37 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def private(path):
+    meta = path.lstat()
+    return not path.is_symlink() and meta.st_uid == os.getuid() and not meta.st_mode & 0o077
+
+
+def check_installation(control):
+    root = Path.cwd()
+    for path in (root, Path("run"), Path("admin.env")):
+        require(private(path), f"expected a private {path.name} owned by the service user")
+    for path in (LIVE, Path("reload")):
+        require(not path.is_symlink() and path.is_file() and os.access(path, os.X_OK)
+                and not path.stat().st_mode & 0o022, f"unsafe executable: {path}")
+    if control:
+        for directory in (Path("data"), Path("backup")):
+            if os.path.lexists(directory):
+                require(private(directory) and directory.is_dir(), "unsafe Control directory")
+    # Check the loaded units, including drop-ins. Deployment copies can be stale.
+    for unit in (NODE, CONTROL) if control else (NODE,):
+        role = "node" if unit == NODE else "control"
+        fields = "WorkingDirectory,ExecStart,ExecReload,EnvironmentFiles,NeedDaemonReload,KillMode,NotifyAccess"
+        info = dict(row.split("=", 1) for row in system("show", unit, "-p", fields).splitlines())
+        require(info["WorkingDirectory"] == str(root)
+                and f"argv[]={root}/xabcio {role} {role}.toml ;" in info["ExecStart"]
+                and info["EnvironmentFiles"].startswith(f"{root}/admin.env ")
+                and info["NeedDaemonReload"] == "no", f"unexpected {role} service settings")
+        if unit == NODE:
+            require(f"argv[]={root}/reload --node {NODE} ;" in info.get("ExecReload", "")
+                    and info["KillMode"] == "mixed" and info["NotifyAccess"] == "exec",
+                    "systemd Node does not support listener handoff")
+
+
 def capability(path):
     if "security.capability" in os.listxattr(path):
         return os.getxattr(path, "security.capability")
@@ -84,7 +117,7 @@ def prepare_capability(path, method):
 
 def restart_control():
     # Snapshot closed redb. Complete this unit even if the SSH client disconnects.
-    backup = Path("backup") / ("rollout-" + time.strftime("%Y%m%d-%H%M%S"))
+    backup = Path("backup") / time.strftime(SNAPSHOT)
     backup.mkdir(mode=0o700, parents=True)
     run("systemd-run", "--user", "--wait", "--collect", "--quiet",
         "--working-directory=" + str(Path.cwd()), "/bin/sh", "-eu", "-c", """
@@ -95,6 +128,29 @@ def restart_control():
         cmp data/xabcio.redb "$1/xabcio.redb"
         """, "snapshot", str(backup), CONTROL, timeout=120)
     require(os.path.samefile(f"/proc/{pid(CONTROL)}/exe", LIVE), "Control did not switch")
+    return backup
+
+
+def rotate_snapshots(latest):
+    # Only the exact layout created by restart_control is eligible. Never recurse.
+    root = latest.parent
+    require(private(root), "unsafe backup directory")
+    snapshots = []
+    for folder in sorted(root.iterdir()):
+        try:
+            stamp = time.strptime(folder.name, SNAPSHOT)
+        except ValueError:
+            continue
+        if time.strftime(SNAPSHOT, stamp) != folder.name:
+            continue
+        db = folder / "xabcio.redb"
+        if (private(folder) and folder.is_dir() and list(folder.iterdir()) == [db]
+                and private(db) and db.is_file() and db.stat().st_nlink == 1 and db.stat().st_size):
+            snapshots.append(folder)
+    require(snapshots and snapshots[-1] == latest, "cannot confirm latest Control snapshot")
+    for folder in snapshots[:-2]:
+        (folder / "xabcio.redb").unlink()
+        folder.rmdir()
 
 
 class Worker:
@@ -105,6 +161,8 @@ class Worker:
         self.port = int(env.get("XABCIO_ADMIN_PORT", "9080"))
         self.control = Path("run/control.sock").is_socket()
         self.promoted = False
+        self.previous = None
+        self.backup = None
         self.candidate = None
         self.lock = None
 
@@ -170,6 +228,7 @@ class Worker:
 
     def inspect(self, control, lock):
         require(self.control == control, "unexpected Control host")
+        check_installation(control)
         if control:
             pid(CONTROL)
         if lock:
@@ -193,8 +252,6 @@ class Worker:
             files.append(Path("control.toml"))
         self.files = {p: digest(p) for p in files}
         self.unchanged()
-        require(" --node " in system("show", NODE, "-p", "ExecReload", "--value"),
-                "systemd Node does not support listener handoff")
         if binary_sha != self.before["digest"]:
             group = system("show", NODE, "-p", "ControlGroup", "--value")
             procs = Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.procs"
@@ -225,6 +282,7 @@ class Worker:
         self.unchanged()
         require(digest(self.candidate) == self.expected, "candidate changed")
         if self.expected != self.before["digest"]:
+            old = LIVE.stat()
             os.link(self.candidate, NEXT)
             try:
                 system("reload", NODE, timeout=90)
@@ -232,13 +290,43 @@ class Worker:
                 if NEXT.exists() and NEXT.samefile(self.candidate):
                     NEXT.unlink()
             require(pid(NODE) != self.before["pid"], "Node handoff not confirmed")
+            self.previous = (self.before["pid"], self.before["digest"], old)
             self.promoted = True
         current = self.state(wait_tcp=self.promoted)
         require(current["digest"] == self.expected and current["build"] == self.version,
                 "incorrect Node build")
         if self.control and not os.path.samefile(f"/proc/{pid(CONTROL)}/exe", LIVE):
-            restart_control()
+            self.backup = restart_control()
+        self.installed = current
         return current
+
+    def drained(self):
+        if self.previous is None:
+            return True
+        try:
+            os.kill(self.previous[0], 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    def finish(self):
+        if not self.previous and not self.backup:
+            return
+        require(self.drained() and self.before == self.installed, "handoff still pending")
+        check_installation(self.control)
+        self.unchanged()
+        if self.control:
+            require(os.path.samefile(f"/proc/{pid(CONTROL)}/exe", LIVE), "Control changed")
+        if self.previous:
+            _, checksum, old = self.previous
+            require(os.path.samestat(PREVIOUS.lstat(), old) and digest(PREVIOUS) == checksum,
+                    "rollback binary changed")
+        if self.backup:
+            rotate_snapshots(self.backup)
+            self.backup = None
+        if self.previous:
+            PREVIOUS.unlink()
+            self.previous = None
 
 
 def main():
@@ -246,7 +334,7 @@ def main():
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     worker = Worker()
     methods = {"inspect": worker.inspect, "stage": worker.stage, "apply": worker.apply,
-               "fleet": worker.fleet}
+               "fleet": worker.fleet, "drained": worker.drained, "finish": worker.finish}
     stream = sys.stdin.buffer
     for line in stream:
         signal.alarm(300)

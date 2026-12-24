@@ -80,7 +80,7 @@ systemctl --user show xabcio-node -p MainPID -p ActiveState -p NRestarts
 3. 脚本通过回环管理口核对新 PID、配置和全部上游的 TCP 状态，原子替换程序并等待 systemd 确认 MainPID。旧进程这时才停止监听，新进程接管 Control 会话。旧进程保留正在处理的 HTTP、SSE、WebSocket 连接并等待宽限期结束。超过期限的请求仍可能中断。计数从新进程启动开始，不重放请求。
 4. 检查 Control 心跳、业务和证书。旧会话释放前 Control 会拒绝重复连接，Node 会自动重连。这段时间管理命令可能需要稍后再试。等待上一代退出再做下一次计划升级。新进程异常崩溃时，服务优先恢复监听，仍在退出中的旧连接可能受影响。
 
-预检失败时检查并移走未消费的 `xabcio.next`。接管前失败的候选程序可在 `xabcio.failed` 检查。已接管的版本保留原程序为 `xabcio.previous`。需要回退到支持热升级的版本时，先确认配置兼容，再将该文件硬链接为 `xabcio.next` 并重载。旧版 0.2.4 缺少接收模式和上述保护，首次迁移和降级都需单独安排。Control 单独维护，使用原来的 redb。
+预检失败时检查并移走未消费的 `xabcio.next`。接管前失败的候选程序可在 `xabcio.failed` 检查。手动交接保留原程序为 `xabcio.previous`。[逐台发布](rollout.md#发布后清理)在验证和旧进程退出后清理本次回退程序，回退时可重新分发原发布包。手动回退到支持热升级的版本时，先确认配置兼容，再将保留的文件硬链接为 `xabcio.next` 并重载。旧版 0.2.4 缺少接收模式和上述保护，首次迁移和降级都需单独安排。Control 单独维护，使用原来的 redb。
 
 在 Mac 原生运行 `python3 -B tests/upgrade.py target/release/xabcio` 验证退出与连接完整性。在有用户级 systemd 的 Linux 加 `--systemd`，使用临时服务、独立证书和回环端口验证监听传递、连续升级、失败保护和进程恢复。
 

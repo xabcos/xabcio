@@ -84,7 +84,7 @@ def connect(name, host, options):
                 result = json.loads(line)
             except (OSError, ValueError) as exc:
                 raise RuntimeError(f"{name}: SSH or protocol failure during {command}") from exc
-            if "error" in result:
+            if isinstance(result, dict) and "error" in result:
                 raise RuntimeError(f"{name}: {result['error']}")
             return result
         try:
@@ -107,6 +107,25 @@ def confirm(control, expected, seconds=30):
         if time.monotonic() >= deadline:
             raise RuntimeError("Control has not confirmed the expected online nodes and revisions")
         time.sleep(1)
+
+
+def finish(channels, selected, control, states, first, seconds=660):
+    # One shared drain window. A failed handoff anywhere keeps all rollback files.
+    deadline = time.monotonic() + seconds
+    pending = list(selected)
+    while pending:
+        pending = [name for name in pending if not channels[name]("drained")]
+        if pending:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("previous Node still draining, rollback files retained")
+            time.sleep(5)
+    for name in selected:
+        state = channels[name]("inspect", control=name == first, lock=False)
+        if state != states[name]:
+            raise RuntimeError(f"{name}: state changed while draining, rollback files retained")
+    confirm(control, states, 5)
+    for name in selected:
+        channels[name]("finish")
 
 
 def run(options, progress):
@@ -176,6 +195,9 @@ def run(options, progress):
                 raise RuntimeError(f"{name}: process or configuration changed during observation")
             confirm(control, states, 5)
             progress.detail(f"{name}: verified {state['build']}  {digest[:12]}")
+        progress.phase = "Post-deploy cleanup"
+        print("Verifying the fleet and waiting for previous processes to exit.", flush=True)
+        finish(channels, selected, control, states, first)
     print("Rolling upgrade and health checks passed.", flush=True)
 
 

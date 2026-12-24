@@ -36,6 +36,7 @@ def wait_until(probe):
 
 
 def setup():
+    os.umask(0o077)
     Path("run").mkdir(mode=0o700)
     Path("data").mkdir(mode=0o700)
     for name in ("ca", "control", "node-control"):
@@ -98,6 +99,10 @@ def test(edge):
     worker = remote.Worker()
     wait_until(lambda: worker.fleet().get("control"))
     before = worker.inspect(control=True, lock=True)
+    for year in (2000, 2001):
+        snapshot = Path(f"backup/rollout-{year}0101-000000")
+        snapshot.mkdir(parents=True)
+        (snapshot / "xabcio.redb").write_bytes(b"old snapshot")
     assert g.call(edge)[0] == 204
     old = remote.pid(remote.CONTROL)
     data = binary.read_bytes()
@@ -112,11 +117,19 @@ def test(edge):
     assert after["digest"] == params["binary_sha"] and g.call(edge)[0] == 204
     assert g.call(edge, "/maintenance")[0] == 503
     assert remote.digest(Path("xabcio.previous")) == before["digest"]
-    assert any(p.stat().st_size for p in Path("backup").glob("*/xabcio.redb"))
-    worker.inspect(control=True, lock=False)
+    assert len(list(Path("backup").glob("*/xabcio.redb"))) == 3
+    wait_until(worker.drained)
+    assert worker.inspect(control=True, lock=False) == after
+    worker.finish()
+    assert not remote.PREVIOUS.exists()
+    remaining = sorted(Path("backup").glob("*/xabcio.redb"))
+    assert len(remaining) == 2 and remaining[0].parent.name == "rollout-20010101-000000"
+    assert remaining[1].stat().st_size
     assert worker.stage(**params)["operation"] == "skip"
     assert worker.apply() == after
-    print("Node handoff, Control snapshot, reconnect and repeat deployment OK")
+    worker.finish()
+    assert sorted(Path("backup").glob("*/xabcio.redb")) == remaining
+    print("Node handoff, drain, snapshot rotation, reconnect and repeat deployment OK")
 
 
 with tempfile.TemporaryDirectory(prefix="xio-ci-", dir=Path.home()) as work:
