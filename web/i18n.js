@@ -27,9 +27,7 @@ const i18n = (() => {
     '路由名称': 'Route',
     '连接网关': 'Sign in',
     '密钥仅在当前页面有效，刷新后需重新输入。': 'Your key stays in this tab until you reload the page.',
-    '浏览器仅保存登录会话。使用共享设备时，请取消勾选。': 'The browser stores only your session. On a shared device, clear the checkbox below.',
-    '在此设备上保持登录 30 天': 'Stay signed in for 30 days',
-    '请允许此站点使用 Cookie，或取消勾选后重试。': 'Allow cookies for this site or clear the checkbox and try again.',
+    '请允许此站点使用 Cookie 后重试。': 'Allow cookies for this site and try again.',
     '未保存的编辑将丢失。': 'You’ll lose your unsaved changes.',
     '退出': 'Sign out',
     '退出失败，请重试。{0}': 'Couldn’t sign out. Please try again. {0}',
@@ -279,6 +277,15 @@ const i18n = (() => {
     '暂无有效密钥。为 Agent 创建独立身份。': 'No active keys. Create a separate key for each agent.',
     '创建密钥': 'Create key',
     '创建管理密钥': 'Create API key',
+    '编辑管理密钥': 'Edit API key',
+    '保存': 'Save',
+    '保持至 {0}': 'Keep {0}',
+    '扩大授权范围': 'Expand access',
+    '将扩大「{0}」的授权范围（{1}）。所有使用该密钥的客户端将立即获得新权限。':
+      'Expand access for “{0}” ({1})? All clients using this key will gain the new permissions immediately.',
+    '确认保存': 'Confirm changes',
+    '密钥已更新，原密钥继续有效。': 'Access updated. Clients can keep using the same key.',
+    '更新密钥': 'Key updated',
     '名称': 'Name',
     '部署助手': 'Deployment assistant',
     '权限': 'Role',
@@ -369,6 +376,13 @@ const i18n = (() => {
       'Only approved upstreams require exact addresses. Smart access is available to editors and operators.',
     '授权范围、角色或有效期不合法': 'Invalid scope, role or expiration.',
     '找不到密钥': 'Key not found.',
+    '请提供密钥版本': 'Include the current key revision.',
+    '请提供密钥变更': 'Specify at least one change to the key.',
+    '请确认授权变更': 'Confirm the permission changes.',
+    '请确认扩大授权范围': 'Confirm the expanded access.',
+    '密钥已更新，请重新打开编辑': 'This key has changed. Reopen it to see the latest settings.',
+    '已有同名有效密钥': 'An active key already uses this name.',
+    '授权已变更，正在刷新': 'Your permissions have changed. Refreshing…',
     '权限或资源范围不足': 'Your role or access scope does not allow this operation.',
     '存储操作失败': 'Storage operation failed.',
     '找不到变更': 'Change not found.',
@@ -520,7 +534,7 @@ const i18n = (() => {
     }
   }
   // Navigation uses plurals. A column identifies one resource and an event describes a completed action.
-  const columns = { 节点: 'Node', 密钥: 'Key' };
+  const columns = { 节点: 'Node' };
   const events = { 创建密钥: 'Key created', 撤销密钥: 'Key revoked', 提交草稿: 'Draft submitted', 取消草稿: 'Draft canceled' };
   const column = (name) => isEnglish() && columns[name] || tr(name);
   const event = (name) => isEnglish() && events[name] || tr(name);

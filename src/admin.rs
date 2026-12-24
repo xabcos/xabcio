@@ -582,12 +582,19 @@ impl Admin {
             Ok(res) => {
                 let age = res.data["max_age"].as_u64();
                 let mut response = json_response(res.code, &res.data);
+                if let Some(tag) = res.grant.and_then(|g| g.parse().ok()) {
+                    response.headers_mut().insert("x-xabcio-grant", tag);
+                }
                 if res.code == 200
                     && let (Some(token), Some(age)) = (fresh, age)
                 {
                     set_cookie(&mut response, &token, age);
                 } else if (logout && res.code == 200) || (!explicit && res.code == 401) {
                     set_cookie(&mut response, "", 0);
+                } else if let Some(age) = res.renewal
+                    && let Some(token) = session_cookie(&s.req_header().headers)
+                {
+                    set_cookie(&mut response, token, age);
                 }
                 response
             }

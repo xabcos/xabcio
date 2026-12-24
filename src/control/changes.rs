@@ -3,7 +3,7 @@ use super::{
     auth::{Key, Role},
     bad, denied, internal,
     link::Node,
-    services::needs_review,
+    services::{bindings, needs_review},
     store::{self, CHANGES, PENDING},
 };
 use crate::{
@@ -66,15 +66,6 @@ fn node_error(key: &Key, error: Answer) -> Answer {
     }
 }
 
-fn check_scope(k: &Key, rule: &Rule) -> ApiResult<()> {
-    if k.owner() {
-        return Ok(());
-    }
-    if rule.targets.is_empty() || !rule.domains().all(|h| k.domain(h)) {
-        return Err(denied());
-    }
-    Ok(())
-}
 impl Proposal {
     fn render(self, key: &Key, old: &str, config: &Config) -> ApiResult<String> {
         let count = self.source.is_some() as u8
@@ -109,7 +100,7 @@ impl Proposal {
                 .iter()
                 .position(|r| r.identifier() == *id)
                 .ok_or_else(|| Answer::error(404, "找不到路由"))?;
-            check_scope(key, &config.routes[i])?;
+            key.check_rule(&config.routes[i])?;
             Some(i)
         } else {
             None
@@ -157,7 +148,7 @@ impl Proposal {
             next.id = self
                 .route_id
                 .unwrap_or_else(|| format!("r_{}", store::random::<12>()));
-            check_scope(key, &next)?;
+            key.check_rule(&next)?;
             Some(next)
         };
         Edit { index, rule }.apply(old).map_err(|e| bad(&e))
@@ -173,9 +164,21 @@ impl Release {
     pub fn visible(&self, k: &Key) -> bool {
         k.owner() || (k.node(&self.node) && k.id == self.author)
     }
-    pub fn detail(&self, k: &Key) -> Value {
+    fn scoped_configs(&self, k: &Key) -> ApiResult<(Config, Config)> {
+        let before = parse(&self.before)?;
+        let after = parse(&self.after)?;
+        if !k.owner() {
+            bindings(k, &before, &after)?;
+        }
+        Ok((before, after))
+    }
+    pub fn detail(&self, k: &Key) -> ApiResult<Value> {
+        let (before, after) = self.scoped_configs(k)?;
+        Ok(self.preview(k, &before, &after))
+    }
+    fn preview(&self, k: &Key, before: &Config, after: &Config) -> Value {
         let mut v = self.view();
-        v["diff"] = diff(&self.before, &self.after, k.owner());
+        v["diff"] = diff(before, after, k.owner());
         if !k.owner() {
             for change in v["diff"].as_array_mut().unwrap() {
                 for side in ["before", "after"] {
@@ -197,41 +200,39 @@ impl Release {
         }
         view
     }
-    fn mark(&mut self, hub: &Hub, status: &str) -> ApiResult<()> {
+    fn mark(&mut self, hub: &Hub, status: &str, grant: Option<&Key>) -> ApiResult<()> {
         self.status = status.into();
         self.updated_at = now();
-        hub.db
-            .release(self, self.operator.as_deref().unwrap_or(&self.author))
-            .map_err(internal)
+        let actor = self.operator.as_deref().unwrap_or(&self.author);
+        if !hub.db.release(self, actor, grant).map_err(internal)? {
+            return Err(denied());
+        }
+        Ok(())
     }
 }
-fn diff(before: &str, after: &str, owner: bool) -> Value {
-    let map = |s: &str| {
-        Config::parse(s)
-            .map(|c| {
-                let mut order = Vec::new();
-                let routes = c
-                    .routes
-                    .into_iter()
-                    .map(|r| {
-                        let id = r.identifier();
-                        if owner {
-                            order.push(id.clone());
-                        }
-                        (id, json!(r))
-                    })
-                    .collect::<BTreeMap<_, _>>();
-                let streams = if owner {
-                    c.streams
-                        .iter()
-                        .map(|r| (r.name.clone(), json!(r)))
-                        .collect::<BTreeMap<_, _>>()
-                } else {
-                    BTreeMap::new()
-                };
-                (c.gateway.access_log, routes, order, streams)
+fn diff(before: &Config, after: &Config, owner: bool) -> Value {
+    let map = |c: &Config| {
+        let mut order = Vec::new();
+        let routes = c
+            .routes
+            .iter()
+            .map(|r| {
+                let id = r.identifier();
+                if owner {
+                    order.push(id.clone());
+                }
+                (id, json!(r))
             })
-            .unwrap_or_default()
+            .collect::<BTreeMap<_, _>>();
+        let streams = if owner {
+            c.streams
+                .iter()
+                .map(|r| (r.name.clone(), json!(r)))
+                .collect::<BTreeMap<_, _>>()
+        } else {
+            BTreeMap::new()
+        };
+        (c.gateway.access_log, routes, order, streams)
     };
     let (old_log, a, old_order, old_streams) = map(before);
     let (new_log, b, new_order, new_streams) = map(after);
@@ -306,7 +307,7 @@ impl Hub {
             } else {
                 "conflict"
             };
-            r.mark(self, status)
+            r.mark(self, status, None)
                 .map_err(|_| "could not reconcile release")?;
         }
         Ok(())
@@ -362,9 +363,9 @@ impl Hub {
         if !dry {
             // A distinct state also prevents older Controls from applying an
             // unvalidated proposal as an ordinary draft after a downgrade.
-            r.mark(self, if review { "review" } else { "draft" })?;
+            r.mark(self, if review { "review" } else { "draft" }, Some(key))?;
         }
-        let mut view = r.detail(key);
+        let mut view = r.preview(key, &current, &next);
         view["count"] = json!(next.routes.len());
         if key.owner() && !next.streams.is_empty() {
             view["stream_count"] = json!(next.streams.len());
@@ -441,11 +442,12 @@ impl Hub {
         // Publish already validates on the node before writing. For a review
         // this is the first time the node may resolve the proposed endpoints.
         // Recheck expiry/revocation after async validation and before the commit.
-        if self.authenticate(c)?.id != key.id {
+        let (current, _) = self.authenticate(c)?;
+        if current.id != key.id {
             return Err(denied());
         }
         r.operator = Some(key.id.clone());
-        r.mark(self, "applying")?;
+        r.mark(self, "applying", Some(key))?;
         match n
             .rpc(Command::Publish {
                 revision: r.revision.clone(),
@@ -454,21 +456,26 @@ impl Hub {
             .await
         {
             Ok(s) if source(&s)? == r.after => {
-                r.mark(self, "applied")?;
+                r.mark(self, "applied", None)?;
                 Ok(r.view())
             }
             Err(e) if e.code < 500 => {
                 r.reason = Some("节点拒绝配置".into());
-                r.mark(self, "failed")?;
+                r.mark(self, "failed", None)?;
                 Err(node_error(key, e))
             }
             _ => Err(Answer {
                 code: 503,
+                grant: None,
+                renewal: None,
                 data: json!({"error":"尚未收到节点回执，请查询变更状态","id":r.id}),
             }),
         }
     }
     pub fn cancel(&self, k: &Key, id: &str) -> ApiResult<Value> {
+        if k.grant.role < Role::Editor {
+            return Err(denied());
+        }
         let first = self.release(k, id)?;
         let n = self.node(k, &first.node)?;
         let _guard = n.update.try_lock().map_err(|_| conflict())?;
@@ -476,8 +483,11 @@ impl Hub {
         if !r.draft() {
             return Err(conflict());
         }
+        if !k.owner() {
+            r.scoped_configs(k)?;
+        }
         r.operator = Some(k.id.clone());
-        r.mark(self, "cancelled")?;
+        r.mark(self, "cancelled", Some(k))?;
         Ok(r.view())
     }
 }
@@ -486,6 +496,51 @@ impl Hub {
 mod tests {
     use super::*;
     use crate::control::store::Store;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn editing_or_revoking_a_key_blocks_in_flight_writes() {
+        let path = std::env::temp_dir().join(format!("xabcio-{}.redb", store::id()));
+        let hub = Hub {
+            owner: String::new(),
+            db: Store::open(&path).unwrap(),
+            nodes: Default::default(),
+        };
+        let old: Key = serde_json::from_value(json!({
+            "id":"agent","digest":"test","created_at":0,
+            "grant":{"name":"agent","role":"operator","domains":["*"],"nodes":["test"]}
+        }))
+        .unwrap();
+        hub.db.record(store::KEYS, &old.id, &old, None).unwrap();
+        let mut r = Release {
+            id: store::id(),
+            node: "test".into(),
+            author: old.id.clone(),
+            operator: None,
+            created_at: now(),
+            updated_at: now(),
+            revision: "initial".into(),
+            before: "before".into(),
+            after: "after".into(),
+            rollback_of: None,
+            reason: None,
+            status: String::new(),
+        };
+        r.mark(&hub, "draft", Some(&old)).unwrap();
+        let mut new: Key = hub.db.get(store::KEYS, &old.id).unwrap().unwrap();
+        new.revision += 1;
+        new.grant.role = Role::Viewer;
+        hub.db.save_key(&new, Some(0), "owner").unwrap();
+        for status in ["draft", "review", "applying", "cancelled"] {
+            assert_eq!(r.mark(&hub, status, Some(&old)).unwrap_err().code, 403);
+        }
+        assert_eq!(hub.release(&new, &r.id).unwrap().status, "draft");
+        assert!(hub.pending(&Node::fixture()).unwrap().is_none());
+        hub.db.revoke_key(&old.id, "owner").unwrap();
+        assert!(hub.db.save_key(&new, Some(1), "owner").is_err());
+        assert!(hub.db.active_keys().unwrap().is_empty());
+        drop(hub);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn missing_acknowledgement_is_reconciled_after_restart() {
         let path = std::env::temp_dir().join(format!("xabcio-{}.redb", store::id()));
@@ -510,7 +565,7 @@ mod tests {
                 reason: None,
                 status: String::new(),
             };
-            r.mark(&open(), "applying").unwrap();
+            r.mark(&open(), "applying", None).unwrap();
             let hub = open();
             assert_eq!(hub.pending(&node).unwrap().as_ref(), Some(&r.id));
             hub.reconcile(&node, &json!({"source":source})).unwrap();

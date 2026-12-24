@@ -204,11 +204,8 @@
       <form id="access">
         <img src="/mark.svg" width="46" height="46" alt="" />
         <h2>连接到 𝐗𝐀𝐁𝐂𝐈𝐎</h2>
-        <p id="authHint">密钥仅在当前页面有效，刷新后需重新输入。</p>
+        <p id="authHint" hidden>密钥仅在当前页面有效，刷新后需重新输入。</p>
         <label>访问密钥<input type="password" id="token" autocomplete="off" required /></label>
-        <label id="rememberRow" hidden>
-          <input type="checkbox" id="remember" checked />在此设备上保持登录 30 天
-        </label>
         <div id="authError" class="error" role="alert"></div>
         <button class="primary">连接网关<i data-icon="arrow"></i></button>
       </form>
@@ -304,14 +301,14 @@
     <dialog id="keyBox">
       <form id="keyForm">
         <div class="drawerHeader">
-          <h2>创建管理密钥</h2>
+          <h2 id="keyTitle"></h2>
           <button type="button" class="icon" id="closeKey" aria-label="关闭">
             <i data-icon="close"></i>
           </button>
         </div>
         <div class="fields">
           <label
-            >名称<input required name="name" maxlength="64" autocomplete="off" placeholder="部署助手"
+            >名称<input required name="name" maxlength="80" autocomplete="off" placeholder="部署助手"
           /></label>
           <div class="pair">
             <label
@@ -323,6 +320,7 @@
             >
             <label
               >有效期<select name="days">
+                <option value="keep" id="keepExpiry" hidden disabled></option>
                 <option value="7">7 天</option>
                 <option value="30" selected>30 天</option>
                 <option value="90">90 天</option>
@@ -357,7 +355,11 @@
           </details>
           <div class="error" id="grantError" role="alert"></div>
         </div>
-        <div class="tools"><button class="primary">创建密钥</button></div>
+        <div class="tools">
+          <button class="plain danger" id="revokeKey" type="button" hidden>撤销密钥</button>
+          <button class="outline" id="cancelKey" type="button">取消</button>
+          <button class="primary" id="saveKey"></button>
+        </div>
       </form>
       <form id="issued" method="dialog" hidden>
         <div class="drawerHeader">

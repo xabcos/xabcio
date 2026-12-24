@@ -5,6 +5,7 @@ const fleet = (() => {
     nodes = [],
     selected = '',
     issuedKey = '',
+    keyDialog,
     page,
     panel,
     last = 0;
@@ -305,7 +306,7 @@ const fleet = (() => {
         compact(c.author),
         date(c.updated_at),
         badge(...status(c.status)),
-        btn(draft(c) ? '审核' : '详情', async () => details(await request('changes/' + c.id))),
+        btn(draft(c) && user.role !== 'viewer' ? '审核' : '详情', async () => details(await request('changes/' + c.id))),
       ]),
       '暂无变更。提交路由或配置后，发布记录会显示在这里。',
     );
@@ -369,7 +370,7 @@ const fleet = (() => {
       refresh(true);
     };
     tools.replaceChildren(btn('关闭', close, 'plain'));
-    if (draft(c)) {
+    if (draft(c) && user.role !== 'viewer') {
       tools.append(btn('取消草稿', () => act('cancel')));
       if (owner() || (!review && canPublish()))
         tools.append(btn(review ? '批准并发布' : '确认发布', () => act('apply'), 'primary'));
@@ -382,21 +383,13 @@ const fleet = (() => {
     const now = Date.now() / 1000;
     const active = keys.filter((k) => k.revoked_at == null && (k.expires_at == null || k.expires_at > now));
     return table(
-      ['密钥', '角色', '节点与域名', '有效期', ''],
+      ['名称', '角色', '节点与域名', '有效期', ''],
       active.map((k) => [
-        cell(k.name, compact(k.id)),
+        cell(k.name),
         cell(k.role[0].toUpperCase() + k.role.slice(1), k.role !== 'viewer' && tr(policies[k.upstream_policy])),
-        cell(k.nodes.join(' · '), k.domains.join(', ')),
+        cell(k.nodes.map(label).join(' · '), k.domains.join(', ')),
         k.expires_at ? date(k.expires_at) : tr('长期有效'),
-        btn(
-          '撤销',
-          async () => {
-            if (!(await ask('撤销密钥', '将立即删除「{0}」及关联会话。此操作无法撤回。', '撤销', k.name))) return;
-            await request('keys/' + k.id, null, 'DELETE');
-            refresh(true);
-          },
-          'plain danger',
-        ),
+        btn('编辑', () => openKey(k)),
       ]),
       '暂无有效密钥。为 Agent 创建独立身份。',
     );
@@ -416,10 +409,26 @@ const fleet = (() => {
       existing: tr('可调整路由参数或删除路由，不能新增或更换绑定。'),
     }[policy.value];
   }
-  function create() {
+  function openKey(key = null) {
+    if ($('saveKey').disabled) return;
+    keyDialog = { key };
     const form = $('keyForm');
     form.reset();
-    $('restrictions').open = false;
+    $('keyTitle').textContent = tr(key ? '编辑管理密钥' : '创建管理密钥');
+    $('saveKey').textContent = tr(key ? '保存' : '创建密钥');
+    $('revokeKey').hidden = $('keepExpiry').hidden = $('keepExpiry').disabled = !key;
+    const unlimited = form.elements.days.querySelector('[value="0"]');
+    unlimited.hidden = unlimited.disabled = !!key && !key.expires_at;
+    if (key) {
+      const fields = form.elements;
+      for (const name of ['name', 'role', 'upstream_policy']) fields[name].value = key[name];
+      for (const name of ['domains', 'targets', 'ips']) fields[name].value = key[name].join(' ');
+      const expiry = new Date(key.expires_at * 1000).toLocaleDateString(document.documentElement.lang, { dateStyle: 'medium' });
+      $('keepExpiry').textContent = key.expires_at ? tr('保持至 {0}', expiry) : tr('长期有效');
+      $('keepExpiry').title = key.expires_at ? date(key.expires_at) : '';
+      fields.days.value = 'keep';
+    }
+    $('restrictions').open = !!key && (key.ips.length > 0 || key.upstream_policy === 'exact');
     restrictions();
     form.hidden = false;
     $('issued').hidden = true;
@@ -430,35 +439,84 @@ const fleet = (() => {
         input.type = 'checkbox';
         input.name = 'nodes';
         input.value = n.id;
-        input.checked = n.id === selected || nodes.length === 1;
+        input.checked = key ? key.nodes.includes(n.id) : n.id === selected || nodes.length === 1;
         const l = node('label');
         l.append(input, n.name);
         return l;
       }),
     );
     $('keyBox').showModal();
+    form.querySelector('.fields').scrollTop = 0;
   }
-  async function issue(e) {
+  async function revokeKey() {
+    const { key } = keyDialog;
+    if (!(await ask('撤销密钥', '将立即删除「{0}」及关联会话。此操作无法撤回。', '撤销', key.name))) return;
+    $('saveKey').disabled = $('revokeKey').disabled = true;
+    try {
+      await request('keys/' + key.id, null, 'DELETE');
+      $('keyBox').close();
+    } catch (err) {
+      keyError(err);
+    } finally {
+      $('saveKey').disabled = $('revokeKey').disabled = false;
+      refresh(true);
+    }
+  }
+  async function updateKey(key, grant) {
+    const path = 'keys/' + key.id;
+    const patch = { revision: key.revision };
+    for (const [name, value] of Object.entries(grant)) {
+      if (JSON.stringify(value) !== JSON.stringify(key[name])) patch[name] = value;
+    }
+    if (Object.keys(patch).length === 1) return true;
+    try {
+      await request(path, patch, 'PATCH');
+    } catch (err) {
+      if (!err.expanded || !$('keyBox').open) throw err;
+      const labels = {
+        role: '角色', nodes: '节点', domains: '授权域名', upstream_policy: '上游授权',
+        ips: '来源 IP 范围', expires_at: '有效期',
+      };
+      const fields = err.expanded.map((name) => tr(labels[name])).join(i18n.isEnglish() ? ', ' : '、');
+      if (!(await ask('扩大授权范围', '将扩大「{0}」的授权范围（{1}）。所有使用该密钥的客户端将立即获得新权限。', '确认保存', key.name, fields))) return false;
+      await request(path, { ...patch, confirm: true }, 'PATCH');
+    }
+    note(tr('密钥已更新，原密钥继续有效。'));
+    return true;
+  }
+  function keyError(err) {
+    $('grantError').textContent = problem(err.message);
+    $('grantError').scrollIntoView({ block: 'nearest' });
+  }
+  async function saveKey(e) {
     e.preventDefault();
-    const data = new FormData(e.target),
-      b = e.submitter,
-      days = Number(data.get('days'));
+    const dialog = keyDialog;
+    const { key } = dialog;
+    const data = new FormData(e.target);
+    const days = data.get('days');
     const grant = {
       name: data.get('name').trim(),
       role: data.get('role'),
       nodes: data.getAll('nodes'),
-      expires_at: days ? Math.floor(Date.now() / 1000) + days * 86400 : null,
     };
+    if (days !== 'keep') grant.expires_at = Number(days) ? Math.floor(Date.now() / 1000) + Number(days) * 86400 : null;
     for (const f of ['domains', 'ips']) grant[f] = split(data.get(f));
     if (grant.role !== 'viewer') {
       grant.upstream_policy = data.get('upstream_policy');
       if (grant.upstream_policy === 'exact') grant.targets = split(data.get('targets'));
     }
-    $('createKey').disabled = b.disabled = true;
+    $('grantError').textContent = '';
+    $('createKey').disabled = $('saveKey').disabled = $('revokeKey').disabled = true;
     try {
+      if (key) {
+        if (!(await updateKey(key, grant))) return;
+        $('keyBox').close();
+        refresh(true);
+        return;
+      }
       const res = await request('keys', grant);
       refresh(true);
-      if (!$('keyBox').open) {
+      if (keyDialog !== dialog || !$('keyBox').open) {
         if (owner()) note(tr('「{0}」已创建。窗口已关闭，如需复制请撤销后重新创建。', grant.name));
         return;
       }
@@ -468,10 +526,11 @@ const fleet = (() => {
       $('agentPrompt').value = agentPrompt();
       $('copyAgent').focus();
     } catch (err) {
-      if ($('keyBox').open) $('grantError').textContent = problem(err.message);
-      else if (owner()) note(tr('创建结果未确认，请先刷新密钥列表。'));
+      if ($('keyBox').open) keyError(err);
+      else if (owner()) note(key ? problem(err.message) : tr('创建结果未确认，请先刷新密钥列表。'));
+      if (key) refresh(true);
     } finally {
-      $('createKey').disabled = b.disabled = false;
+      $('createKey').disabled = $('saveKey').disabled = $('revokeKey').disabled = false;
     }
   }
   function agentPrompt(key = 'xio_••••••••') {
@@ -502,6 +561,7 @@ const fleet = (() => {
     }
   }
   function clearKey() {
+    keyDialog = null;
     issuedKey = '';
     $('agentPrompt').value = '';
     $('copyStatus').textContent = '';
@@ -509,6 +569,7 @@ const fleet = (() => {
   function events(list) {
     const captions = {
       'key.created': '创建密钥',
+      'key.updated': '更新密钥',
       'key.revoked': '撤销密钥',
       'node.reload': '重载配置',
       'change.draft': '提交草稿',
@@ -707,14 +768,38 @@ const fleet = (() => {
       refresh(true);
     };
     $('sync').onclick = () => refresh(true);
-    $('createKey').onclick = create;
-    $('closeKey').onclick = () => $('keyBox').close();
+    $('createKey').onclick = () => openKey();
+    $('closeKey').onclick = $('cancelKey').onclick = () => $('keyBox').close();
+    $('revokeKey').onclick = revokeKey;
     $('keyBox').onclose = clearKey;
-    $('keyForm').onsubmit = issue;
+    $('keyForm').onsubmit = saveKey;
     $('copyAgent').onclick = () => copyKey(true);
     $('copyKey').onclick = () => copyKey(false);
   }
+  async function checkGrant(tag) {
+    // The same node revision can now contain a different set of visible routes.
+    if (!active() || !tag || tag === user.id + '.' + (user.revision ?? 0)) return;
+    const previous = user;
+    const next = await request('me');
+    // A rename or expiry edit does not change the contents of an open form.
+    const scope = ['id', 'role', 'nodes', 'domains', 'upstream_policy', 'targets', 'ips'];
+    if (previous === user && scope.every((k) => JSON.stringify(previous[k]) === JSON.stringify(next[k]))) {
+      user = next;
+      return;
+    }
+    if (previous === user) {
+      reset();
+      refresh(true);
+    }
+    throw new Error('授权已变更，正在刷新');
+  }
   function reset() {
+    main.hidden = $('logout').hidden = true;
+    for (const dialog of document.querySelectorAll('dialog[open]:not(#auth)')) dialog.close();
+    $('editForm').reset();
+    $('keyForm').reset();
+    $('policyHint').textContent = '';
+    samples = [];
     $('diagnostics').open = false;
     diagnostics([]);
     panel = null;
@@ -729,7 +814,7 @@ const fleet = (() => {
     $('raw').value = '';
     clearKey();
     streams();
-    for (const id of ['panel', 'diff', 'rows', 'peer', 'grants', 'serviceSelect']) $(id).replaceChildren();
+    for (const id of ['panel', 'diff', 'rows', 'peer', 'grants', 'serviceSelect', 'nodeDetail']) $(id).replaceChildren();
     document.querySelectorAll('[data-fleet]').forEach((a) => (a.hidden = true));
     $('peer').hidden = true;
   }
@@ -739,6 +824,7 @@ const fleet = (() => {
     diagnostics,
     streams,
     reset,
+    checkGrant,
     navigate,
     ready,
     scoped,

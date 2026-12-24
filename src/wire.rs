@@ -31,15 +31,26 @@ pub fn digest(s: &str) -> String {
 pub struct Answer {
     pub code: u16,
     pub data: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal: Option<u64>,
 }
 impl Answer {
     pub fn ok(data: Value) -> Self {
-        Self { code: 200, data }
+        Self {
+            code: 200,
+            data,
+            grant: None,
+            renewal: None,
+        }
     }
     pub fn error(code: u16, why: &str) -> Self {
         Self {
             code,
             data: json!({"error":why}),
+            grant: None,
+            renewal: None,
         }
     }
 }

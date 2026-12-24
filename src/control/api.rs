@@ -121,11 +121,26 @@ impl Hub {
             None => Err(bad("请指定 node")),
         }
     }
-    pub async fn handle(&self, c: Call) -> ApiResult<Value> {
+    pub async fn handle(&self, c: Call) -> Answer {
         if c.path == "/api/session" {
-            return self.session(&c);
+            return self.session(&c).map(Answer::ok).unwrap_or_else(|e| e);
         }
-        let k = self.authenticate(&c)?;
+        let (k, renewal) = match self.authenticate(&c) {
+            Ok(k) => k,
+            Err(e) => return e,
+        };
+        // Even a 403 can be the first response after a grant was narrowed.
+        let grant = format!("{}.{}", k.id, k.revision);
+        let mut answer = self
+            .authorized(c, k)
+            .await
+            .map(Answer::ok)
+            .unwrap_or_else(|e| e);
+        answer.grant = Some(grant);
+        answer.renewal = renewal;
+        answer
+    }
+    async fn authorized(&self, c: Call, k: Key) -> ApiResult<Value> {
         let Some(suffix) = c.path.strip_prefix("/api/") else {
             return Err(bad("无效路径"));
         };
@@ -227,7 +242,7 @@ impl Hub {
                         .collect(),
                 ))
             }
-            ("GET", ["changes" | "deployments", id]) => Ok(self.release(&k, id)?.detail(&k)),
+            ("GET", ["changes" | "deployments", id]) => self.release(&k, id)?.detail(&k),
             ("POST", ["changes", id, "apply"]) => self.apply(&c, &k, id, false).await,
             ("DELETE", ["changes", id]) => self.cancel(&k, id),
             ("POST", ["deployments", id, "rollback"]) => self.apply(&c, &k, id, true).await,

@@ -1,5 +1,6 @@
 """Native end-to-end test. No external network, production credentials or containers."""
 
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
@@ -218,7 +219,7 @@ policy.status=204
         if expires:
             assert 0 < res["max_age"] <= expires
         else:
-            assert res == {"max_age": 30 * 86400}
+            assert res == {"max_age": 400 * 86400}
         return {**WEB, "Cookie": cookie}
 
     def wait(self, n=3):
@@ -303,7 +304,9 @@ policy.status=204
         if os.environ.get("CHECK_DOCS"):
             guide = api("/llms.txt", key="").decode()
             assert "XABCIO" in guide and "/api/services" in guide and "requires_owner" in guide
+            assert "PATCH /api/keys/{id}" in guide and "confirm=true" in guide
             spec = api("/openapi.json", key="")
+            assert spec["paths"]["/api/keys/{id}"]["patch"]["operationId"] == "updateKey"
             assert {"/api/me", "/api/services"} <= spec["paths"].keys() and not any(
                 "/v1/" in p for p in spec["paths"]
             )
@@ -374,7 +377,7 @@ policy.status=204
         api("/api/keys", {**grant, "role": "owner"}, status=400)
 
         def mint(role, **extra):
-            return api("/api/keys", {**grant, "role": role, **extra})
+            return api("/api/keys", {**grant, "name": role + "-" + secrets.token_hex(4), "role": role, **extra})
 
         k = mint("editor")
         editor = k["token"]
@@ -399,13 +402,16 @@ policy.status=204
                 h["Origin"] = origin
             api("/api/session", method="DELETE", key="", headers=h, status=403)
         assert api("/api/me", key="", headers=owner_web)["role"] == "owner"
-        temporary = mint("viewer", expires_at=int(time.time()) + 3)
+        temporary = mint("viewer", name="Reusable", expires_at=int(time.time()) + 3)
         short = temporary["token"]
         brief = self.login(short, expires=3)
         assert api("/api/me", key="", headers=brief)["role"] == "viewer"
         eventually(lambda: api("/api/me", key="", headers=brief, status=None) == 401, 6)
         listed = {row["id"] for row in api("/api/keys")}
         assert temporary["key"]["id"] not in listed and k["key"]["id"] in listed
+        mint("viewer", name="reusable")
+        api("/api/keys/" + temporary["key"]["id"], {"revision": 1, "expires_at": None},
+            method="PATCH", status=404)
         print("session scope · same-origin checks · expiry", flush=True)
         api("/api/keys", key=editor, status=403)
         api("/api/events", key=editor, status=403)
@@ -678,7 +684,6 @@ policy.status=204
             )
             for secs in (50, 60)
         ]
-        from concurrent.futures import ThreadPoolExecutor
 
         def commit(d):
             return api("/api/changes/" + d["id"] + "/apply", {}, status=None)
@@ -689,6 +694,7 @@ policy.status=204
         assert api("/api/nodes", key=viewer)[0]["routes"] == 1
         api("/api/changes/" + a["id"], key=viewer, status=404)
         api("/api/changes/" + a["id"] + "/apply", {}, key=op, status=404)
+        self.key_edits(grant)
         self.upstreams(grant, viewer, op)
         current = api("/api/state?node=gamma")
         reload = "/api/reload?node=gamma"
@@ -728,6 +734,104 @@ policy.status=204
             assert secret not in logs
         print("concurrent edits · offline isolation · secret hygiene · OK", flush=True)
 
+    def key_edits(self, grant):
+        api = self.api
+        keys = "/api/keys"
+
+        def create(name):
+            return api(keys, dict(grant, name=name), status=None)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert sorted(pool.map(create, ["Unique", " unique "])) == [200, 409]
+        expires = int(time.time()) + 7200
+        target = f"127.0.0.1:{self.up.server_port}"
+        issued = api(keys, dict(grant, name="  Agent  ", role="operator", targets=[target],
+                                ips=["127.0.0.0/8"], expires_at=expires))
+        key, token = issued["key"], issued["token"]
+        assert key["name"] == "Agent"
+        path = keys + "/" + key["id"]
+        web = self.login(token, expires=7200)
+
+        def patch(status=200, **changes):
+            return api(path, {"revision": key["revision"], **changes}, method="PATCH", status=status)
+
+        api(path, {"name": "other"}, method="PATCH", status=400)
+        api(path, {"name": "other"}, method="PATCH", key=token, status=403)
+        api(keys + "/owner", {"revision": 0, "name": "other"}, method="PATCH", status=404)
+        for invalid in ({"role": "owner"}, {"id": "owner"}, {"digest": "x"},
+                        {"name": "  "}, {"expires_at": 1}, {"ips": ["invalid"]},
+                        {"nodes": ["unknown"]}, {"domains": []}, {"confirm": "yes"}):
+            patch(400, **invalid)
+        assert "expanded" not in patch(409, name="UNIQUE")
+        expanded = dict(nodes=["alpha", "beta"], domains=["*"], ips=[], expires_at=None,
+                        upstream_policy="smart")
+        assert set(patch(409, **expanded)["expanded"]) == set(expanded)
+        assert api("/api/me", key=token)["revision"] == key["revision"]
+
+        def rename(name):
+            return patch(None, name=name)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert sorted(pool.map(rename, ["Renamed", "Updated"])) == [200, 409]
+        patch(409, confirm=True, **expanded)
+        key = next(k for k in api(keys) if k["id"] == key["id"])
+        assert key["expires_at"] == expires and key["created_at"] == issued["key"]["created_at"]
+        assert "digest" not in key and "token" not in key
+        response = {}
+        assert api("/api/me", key="", headers=web, response_headers=response)["name"] == key["name"]
+        assert "set-cookie" not in response
+        # Extending a short-lived key also extends an active browser session.
+        key = patch(confirm=True, expires_at=None)
+        api("/api/me", key="", headers=web, response_headers=response)
+        assert response["set-cookie"].startswith(web["Cookie"] + ";")
+        assert f"Max-Age={400 * 86400};" in response["set-cookie"]
+        response.clear()
+        api("/api/me", key="", headers=web, response_headers=response)
+        assert "set-cookie" not in response
+
+
+        # A stale grant must not authorize even the old side of an edit or a deletion.
+        state = api("/api/routes?node=beta", key=token)
+        route = state["routes"][0]
+        req = dict(node="beta", revision=state["revision"], route_id=route["id"])
+        drafts = []
+        for change in (dict(delete=True), dict(patch={"timeout_secs": 91}),
+                       dict(patch={"host": "new.beta.example"}),
+                       dict(patch={"aliases": ["new.beta.example"]})):
+            draft = api("/api/changes", {**req, **change}, key=token)
+            drafts.append("/api/changes/" + draft["id"])
+        key = patch(domains=["new.beta.example"], ips=["127.0.0.1/32"])
+        assert "token" not in key and "digest" not in key
+        assert not api("/api/routes?node=beta", key="", headers=web)["routes"]
+        for draft in drafts:
+            api(draft, key=token, status=403)
+            api(draft + "/apply", {}, key=token, status=403)
+            api(draft, method="DELETE", key=token, status=403)
+        key = patch(confirm=True, domains=[route["host"]])
+        api(drafts[-1] + "/apply", {}, key=token, status=403)
+        assert api(drafts[1], key=token)["status"] == "draft"
+        key = patch(role="viewer")
+        assert key["upstream_policy"] == "existing" and not key["targets"]
+        api(drafts[1], method="DELETE", key=token, status=403)
+        api(drafts[1] + "/apply", {}, key="", headers=web, status=403)
+        assert patch(409, role="operator")["expanded"] == ["role"]
+        key = patch(role="operator", confirm=True)
+        assert api(drafts[1] + "/apply", {}, key="", headers=web)["status"] == "applied"
+        undo = drafts[1].replace("/changes/", "/deployments/") + "/rollback"
+        rev = {"revision": api("/api/routes?node=beta", key=token)["revision"]}
+        key = patch(confirm=True, domains=["new.beta.example"])
+        api(undo, rev, key=token, status=403)
+        assert api(undo, rev)["status"] == "applied"
+        key = patch(confirm=True, ips=["192.0.2.0/24"])
+        api("/api/me", key=token, status=403)
+        api("/api/me", key="", headers=web, status=401)
+        events = [e for e in api("/api/events") if e["id"] == key["id"] and e["action"] == "key.updated"]
+        assert len(events) == key["revision"] - 1 and all(e["actor"] == "owner" for e in events)
+        api(path, method="DELETE")
+        patch(404, name="gone")
+        assert create(key["name"]) == 200
+        print("key edits · concurrent writes, sessions, scope, rollback & audit · OK", flush=True)
+
     def upstreams(self, grant, viewer, legacy):
         api = self.api
         target = f"127.0.0.1:{self.up.server_port}"
@@ -745,11 +849,11 @@ policy.status=204
         ):
             api("/api/keys", {**grant, **invalid}, status=400)
         smart = api("/api/keys", grant)["token"]
-        editor = api("/api/keys", dict(grant, role="editor"))["token"]
+        editor = api("/api/keys", dict(grant, name="smart editor", role="editor"))["token"]
         exact = api(
-            "/api/keys", dict(grant, upstream_policy="exact", targets=[target])
+            "/api/keys", dict(grant, name="exact", upstream_policy="exact", targets=[target])
         )["token"]
-        existing = api("/api/keys", dict(grant, upstream_policy="existing"))["token"]
+        existing = api("/api/keys", dict(grant, name="existing", upstream_policy="existing"))["token"]
         assert api("/api/me", key=viewer)["upstream_policy"] == "existing"
         assert api("/api/me", key=legacy)["upstream_policy"] == "exact"
         assert "services.read" in api("/api/me", key=smart)["permissions"]
@@ -783,7 +887,7 @@ policy.status=204
         assert propose(exact, dry_run=True)["validation"] == "node"
         # Node validation checks the whole snapshot. Only owners get its raw errors.
         loop = f"127.0.0.1:{self.tcp['beta']}"
-        scoped = api("/api/keys", dict(grant, upstream_policy="exact", targets=[loop]))["token"]
+        scoped = api("/api/keys", dict(grant, name="scoped", upstream_policy="exact", targets=[loop]))["token"]
         assert propose(scoped, 422, dry_run=True, targets=[loop])["error"] == "节点拒绝配置"
         assert loop in propose(TOKEN, 422, dry_run=True, targets=[loop])["error"]
         propose(status=403, aliases=["outside.test"])
@@ -883,7 +987,7 @@ targets=["127.0.0.1:2"]
         assert api(rollback, undo, key=smart)["status"] == "applied"
         assert state()["routes"][-1]["rule"]["path"] == "/"
         # Deletion is allowed, but restoring an unauthorized target requires Owner.
-        other = dict(grant, upstream_policy="exact", targets=["http://" + target])
+        other = dict(grant, name="other", upstream_policy="exact", targets=["http://" + target])
         for key in (existing, api("/api/keys", other)["token"]):
             remove = dict(body, revision=state()["revision"], delete=True)
             change_id = api("/api/changes", remove, key=key)["id"]

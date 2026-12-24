@@ -48,7 +48,7 @@ Local processes can reach the standalone admin API without credentials by defaul
 - `xabcio node` forwards requests from its local snapshot. It supports downstream HTTP/2, TLS, SSE and WebSockets. A node continues forwarding if its connection to Control drops.
 - `xabcio control` manages identities, change previews, publication, rollback and audit history in an embedded redb database. Nodes initiate the connection over mutual TLS.
 - The console groups rules by node and primary hostname. Expand a site to see its rules in matching order. The add button inherits only the primary hostname. Rule IDs, configuration order and the agent API stay unchanged.
-- [Scoped agent keys](docs/control.md#上游授权) can discover trusted services by node and domain. Operators can publish trusted bindings and submit other addresses for owner review. See the [agent guide](web/llms.txt).
+- [Scoped agent keys](docs/control.md#上游授权) can discover trusted services by node and domain. Owners can edit permissions in place without distributing a new key. Operators can publish trusted bindings and submit other addresses for owner review. See the [agent guide](web/llms.txt).
 
 Read the [routing reference](docs/routing.md), [deployment guide](deploy/README.md), [multi-node guide](docs/control.md) and [benchmark notes](docs/performance.md) in Chinese.
 

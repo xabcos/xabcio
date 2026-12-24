@@ -117,8 +117,42 @@ impl Catalog {
     }
 }
 
-// Apply the same binding rule to proposals, saved drafts and reverse changes.
-// A name, limit or CORS edit does not introduce a new upstream binding.
+// A grant can change after a draft was saved. Check both sides, including
+// aliases and deletions. Only new bindings need an upstream policy check.
+pub(super) fn bindings<'a>(
+    key: &Key,
+    before: &Config,
+    after: &'a Config,
+) -> ApiResult<Vec<&'a Rule>> {
+    if before.streams != after.streams || before.gateway != after.gateway {
+        return Err(denied());
+    }
+    let mut previous: HashMap<_, _> = before.routes.iter().map(|r| (r.identifier(), r)).collect();
+    let mut bindings = Vec::new();
+    for rule in &after.routes {
+        let old = previous.remove(&rule.identifier());
+        if old == Some(rule) {
+            continue;
+        }
+        key.check_rule(rule)?;
+        if let Some(old) = old {
+            key.check_rule(old)?;
+            if old.targets == rule.targets
+                && old.host == rule.host
+                && old.aliases == rule.aliases
+                && old.path == rule.path
+            {
+                continue;
+            }
+        }
+        bindings.push(rule);
+    }
+    for deleted in previous.values() {
+        key.check_rule(deleted)?;
+    }
+    Ok(bindings)
+}
+
 pub async fn needs_review(
     key: &Key,
     node: &str,
@@ -128,22 +162,7 @@ pub async fn needs_review(
     if key.owner() {
         return Ok(false);
     }
-    if before.streams != after.streams {
-        return Err(super::denied());
-    }
-    let previous: HashMap<_, _> = before.routes.iter().map(|r| (r.identifier(), r)).collect();
-    let bindings: Vec<_> = after
-        .routes
-        .iter()
-        .filter(|r| {
-            !previous.get(&r.identifier()).is_some_and(|old| {
-                old.targets == r.targets
-                    && old.host == r.host
-                    && old.aliases == r.aliases
-                    && old.path == r.path
-            })
-        })
-        .collect();
+    let bindings = bindings(key, before, after)?;
     if bindings.is_empty() {
         return Ok(false);
     }

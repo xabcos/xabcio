@@ -224,6 +224,81 @@ const fs = require('node:fs');
     await page.waitForFunction(() => !document.getElementById('agentPrompt').value);
     assert(!(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).includes(key));
   }
+  async function editKey(key) {
+    await checkColumns(['名称', '角色', '节点与域名', '有效期', ''], ['Name', 'Role', 'Nodes and domains', 'Expiration', '']);
+    assert.equal(await page.textContent('#panel tbody td:first-child'), key.name);
+    assert(!(await page.textContent('#panel')).includes(key.id.slice(-8)));
+    await page.click('#createKey');
+    await page.fill('#keyForm [name=name]', '  browser qa ');
+    await page.fill('#keyForm [name=domains]', 'api.alpha.example');
+    await page.check('#grants input[value=alpha]');
+    await page.click('#saveKey');
+    await page.locator('#grantError').getByText('已有同名有效密钥').waitFor();
+    await page.click('#cancelKey');
+    await page.click('#panel tbody button');
+    assert.equal(await page.inputValue('#keyForm [name=days]'), 'keep');
+    assert(await page.isEnabled('#keepExpiry'));
+    assert.equal(await page.inputValue('#keyForm [name=role]'), 'operator');
+    assert.equal(await page.inputValue('#keyForm [name=name]'), key.name);
+    await shot('key-edit', page.locator('#keyBox'));
+    await page.fill('#keyForm [name=name]', 'Browser Agent');
+    await page.click('#restrictions summary');
+    await page.fill('#keyForm [name=ips]', '127.0.0.1/32');
+    await page.click('#saveKey');
+    await page.locator('#panel').getByText('Browser Agent').waitFor();
+    const access = () => page.evaluate(async () => (await request('keys'))[0]);
+    const saved = await access();
+    assert.equal(saved.id, key.id);
+    assert.equal(saved.expires_at, key.expires_at);
+    assert.equal(saved.revision, key.revision + 1);
+    assert.deepEqual(saved.ips, ['127.0.0.1/32']);
+    assert(!(await page.isVisible('#issued')));
+    await page.click('header .language');
+    await page.setViewportSize({ width: 320, height: 690 });
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    assert.equal(await page.textContent('#keyTitle'), 'Edit API key');
+    assert(await page.isVisible('#keyForm [name=ips]'));
+    assert(await page.locator('#keyBox').evaluate((box) => box.scrollWidth <= box.clientWidth + 1));
+    await shot('key-edit-mobile', page.locator('#keyBox'));
+    await page.fill('#keyForm [name=ips]', '');
+    await page.click('#saveKey');
+    await page.locator('#confirmText').getByText(/Source IP ranges/).waitFor();
+    await page.click('#confirm [value=cancel]');
+    assert.deepEqual(await access(), saved);
+    await page.click('#saveKey');
+    await page.click('#confirmOk');
+    await page.locator('#keyBox').waitFor({ state: 'hidden' });
+    assert.deepEqual((await access()).ips, []);
+    await page.setViewportSize({ width: 1360, height: 850 });
+    await page.click('header .language');
+  }
+  async function ownerEdit(fields) {
+    await page.evaluate(async ({ owner, fields }) => {
+      const { id, revision } = await request('me');
+      const response = await fetch('/api/keys/' + id, {
+        method: 'PATCH', headers: { Authorization: 'Bearer ' + owner, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revision, ...fields }), credentials: 'omit',
+      });
+      if (!response.ok) throw new Error('Owner edit failed ' + response.status);
+      await refresh(true);
+    }, { owner: token, fields });
+  }
+  async function changeLiveAccess() {
+    // Use a separate Owner request while the page remains logged in as the agent.
+    await page.locator('#rows .row').first().click();
+    await page.fill('#editForm [name=timeout_secs]', '117');
+    await ownerEdit({ name: 'Renamed Browser Agent' });
+    assert(await page.isVisible('#drawer'));
+    assert.equal(await page.inputValue('#editForm [name=timeout_secs]'), '117');
+    await ownerEdit({ role: 'viewer', domains: ['hidden.alpha.example'], confirm: true });
+    await page.waitForFunction(() => fleet.readOnly && state?.routes.length === 0);
+    assert(!(await page.isVisible('#new')));
+    assert(!(await page.isVisible('#drawer')));
+    assert(!(await page.textContent('#rows')).includes('api.alpha.example'));
+    await ownerEdit({ role: 'operator', domains: ['api.alpha.example'], upstream_policy: 'smart', confirm: true });
+    await page.waitForFunction(() => !fleet.readOnly && state?.routes.length === 1);
+    await page.waitForSelector('#new');
+  }
   async function rollbackLatest() {
     await go('deployments');
     await page.getByRole('button', { name: '详情' }).first().click();
@@ -313,8 +388,9 @@ const fs = require('node:fs');
   }
   try {
     await openBrowser();
-    await page.waitForSelector('#remember');
-    assert(await page.isChecked('#remember'));
+    await page.waitForSelector('#token');
+    assert.equal(await page.locator('#auth input[type=checkbox]').count(), 0);
+    assert(!(await page.isVisible('#authHint')));
     assert.equal(await page.getAttribute('html', 'lang'), 'zh-CN');
     await shot('login');
     await page.click('#auth .language');
@@ -334,7 +410,7 @@ const fs = require('node:fs');
     await page.waitForSelector('#panel tbody tr');
     const saved = await cookie();
     assert(saved && saved.httpOnly && saved.secure && saved.sameSite === 'Strict');
-    assert(saved.value !== token && saved.expires > Date.now() / 1000 + 29 * 86400);
+    assert(saved.value !== token && saved.expires > Date.now() / 1000 + 399 * 86400);
     const storage = await page.evaluate(() =>
       JSON.stringify([localStorage, sessionStorage, document.cookie]),
     );
@@ -392,6 +468,8 @@ const fs = require('node:fs');
     assert.equal(await page.textContent('#createKey'), 'Create key');
     await page.click('header .language');
     await page.click('#createKey');
+    assert(await page.isDisabled('#keepExpiry'));
+    assert.equal(await page.inputValue('#keyForm [name=days]'), '30');
     await page.fill('#keyForm input[name=name]', 'Browser QA');
     await page.fill('#keyForm input[name=domains]', 'api.alpha.example');
     await page.check('#grants input[value=alpha]');
@@ -414,16 +492,16 @@ const fs = require('node:fs');
     assert(operator.startsWith('xio_'));
     await copyForAgent(operator);
     await page.locator('#panel').getByText('智能授权').waitFor();
-    assert.equal(await page.textContent('#panel tbody td:first-child small'), key.id.slice(-8));
+    await editKey(key);
     await page.click('#logout');
-    await page.waitForSelector('#remember');
-    await page.uncheck('#remember');
+    await page.waitForSelector('#token');
     await page.fill('#token', operator);
     await page.click('#access button');
     await page.waitForSelector('#logout');
     await go('routes');
     assert(!(await page.isVisible('#protocols')));
     assert.equal(await page.locator('#tcpRows tr').count(), 0, 'operator must not see TCP listeners');
+    await changeLiveAccess();
     async function submitRoute(prefix) {
       await page.click(prefix ? '#new' : '.addRule');
       await page.selectOption('#serviceSelect', { index: 1 });
@@ -455,9 +533,11 @@ const fs = require('node:fs');
     await page.locator('#diff').getByText(/仅通过静态检查/).waitFor();
     assert(!(await page.isVisible('#changeTools .primary')));
     await page.click('#changeTools .plain');
-    await page.click('#logout');
-    await page.waitForSelector('#remember');
-    await page.check('#remember');
+    await ownerEdit({ ips: ['192.0.2.0/24'] });
+    await page.waitForSelector('#auth');
+    assert(await page.evaluate(() => !state && !fleet.active && !auth));
+    assert.equal(await page.textContent('#panel'), '');
+    assert(!(await cookie()));
     await page.fill('#token', token);
     await page.click('#access button');
     await page.getByRole('button', { name: '审核' }).click();
@@ -471,12 +551,15 @@ const fs = require('node:fs');
     await page.locator('#rows').getByText('Browser draft').waitFor();
     await rollbackLatest();
     await go('keys');
-    await page.getByRole('button', { name: '撤销' }).click();
+    await page.locator('#panel').getByText('Renamed Browser Agent').waitFor();
+    await page.click('#panel tbody button');
+    await page.click('#revokeKey');
     await page.click('#confirmOk');
     await page.locator('#panel').getByText(/暂无有效密钥/).waitFor();
-    assert.equal(await page.locator('#panel').getByText('Browser QA').count(), 0);
+    assert.equal(await page.locator('#panel').getByText('Renamed Browser Agent').count(), 0);
     await go('events');
     await page.locator('#panel').getByText('撤销密钥').waitFor();
+    await page.locator('#panel').getByText('更新密钥').first().waitFor();
     await checkColumns(['时间', '操作', '执行者', '节点'], ['Time', 'Action', 'Actor', 'Node']);
     await go('routes');
     assert.equal(await page.evaluate(() => {
@@ -635,19 +718,18 @@ const fs = require('node:fs');
     await page.setViewportSize({ width: 320, height: 700 });
     await fit();
     await page.click('#logout');
-    await page.waitForSelector('#remember');
+    await page.waitForSelector('#token');
     assert(!(await cookie()));
     await fit();
     await shot('login-mobile');
     await context.addCookies([saved]);
     await page.reload();
-    await page.waitForSelector('#remember');
+    await page.waitForSelector('#token');
     assert(!(await cookie()), 'the old cookie was not invalidated');
-    await page.uncheck('#remember');
     await page.fill('#token', token);
     await page.click('#access button');
     await page.waitForSelector('#logout');
-    assert(!(await cookie()));
+    assert(await cookie());
     const [existing, viewer] = await page.evaluate(async () => {
       const grant = {
         name: 'Existing QA',
@@ -661,10 +743,9 @@ const fs = require('node:fs');
         (await request('keys', { ...grant, name: 'Viewer QA', role: 'viewer' })).token,
       ];
     });
-    await page.reload();
-    await page.waitForSelector('#remember');
-    console.log('browser · reload, Chromium restart, logout, rejected old session, opt-out · OK');
-    await page.uncheck('#remember');
+    await page.click('#logout');
+    await page.waitForSelector('#token');
+    console.log('browser · automatic sign-in, reload, Chromium restart, logout, rejected old session · OK');
     await page.fill('#token', existing);
     await page.click('#access button');
     await page.waitForSelector('#logout');
@@ -683,8 +764,10 @@ const fs = require('node:fs');
     await page.selectOption('#peer', 'beta');
     await page.locator('#empty').getByText('当前授权范围内没有路由').waitFor();
     await page.reload();
-    await page.waitForSelector('#remember');
-    await page.uncheck('#remember');
+    await page.waitForSelector('#logout');
+    assert(await cookie());
+    await page.click('#logout');
+    await page.waitForSelector('#token');
     await page.fill('#token', viewer);
     await page.click('#access button');
     await page.locator('#rows .row').first().click();

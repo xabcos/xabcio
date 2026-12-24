@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "XABCIO",
-    "version": "0.5.0"
+    "version": "0.5.1"
   },
   "security": [
     {
@@ -22,6 +22,10 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "revision": {
+                      "type": "integer",
+                      "description": "Grant revision for scoped keys. Independent of node configuration revisions."
+                    },
                     "role": {
                       "enum": [
                         "viewer",
@@ -698,7 +702,7 @@
                 "schema": {
                   "type": "array",
                   "items": {
-                    "type": "object"
+                    "$ref": "#/components/schemas/KeyInfo"
                   }
                 }
               }
@@ -719,6 +723,7 @@
       "post": {
         "operationId": "createKey",
         "summary": "Owner only. Returns token once.",
+        "description": "Names must be unique among active keys after trimming and lowercasing. Duplicate names return 409.",
         "requestBody": {
           "required": true,
           "content": {
@@ -735,7 +740,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "type": "object",
+                  "required": ["key", "token"],
+                  "properties": {
+                    "key": { "$ref": "#/components/schemas/KeyInfo" },
+                    "token": { "type": "string", "description": "Shown only at creation." }
+                  }
                 }
               }
             }
@@ -754,6 +764,43 @@
       }
     },
     "/api/keys/{id}": {
+      "patch": {
+        "operationId": "updateKey",
+        "summary": "Owner only. Update an active grant in place.",
+        "description": "Send the current key revision and only the fields to change. Arrays replace the entire list. The token stays valid under the new grant. A 409 with expanded lists permissions that require explicit approval. Retry the same patch with confirm=true only after approval. Other conflicts require a fresh read.",
+        "parameters": [
+          { "in": "path", "name": "id", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/GrantPatch" },
+              "example": { "revision": 1, "role": "viewer" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated key metadata. No token or digest.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/KeyInfo" } }
+            }
+          },
+          "409": {
+            "description": "Stale revision, duplicate active name or explicit confirmation required.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          },
+          "default": {
+            "description": "400 invalid patch, 401 invalid credentials, 403 owner required, 404 missing or inactive key.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
+        }
+      },
       "delete": {
         "operationId": "revokeKey",
         "summary": "Owner only. Delete a key and its sessions immediately.",
@@ -1040,14 +1087,15 @@
         "enum": ["smart", "exact", "existing"],
         "description": "Smart editors and operators can discover trusted services and submit unlisted bindings for owner review. Exact requires non-empty targets. Existing forbids new bindings. Omission at creation preserves legacy behavior, exact with targets and existing otherwise."
       },
-      "Grant": {
+      "GrantFields": {
         "type": "object",
         "properties": {
           "role": {
             "enum": ["viewer", "editor", "operator"]
           },
           "name": {
-            "type": "string"
+            "type": "string",
+            "description": "1–80 characters after trimming. Active names are unique ignoring case."
           },
           "nodes": {
             "type": "array",
@@ -1079,17 +1127,51 @@
           },
           "expires_at": {
             "type": ["integer", "null"],
-            "description": "Unix seconds"
+            "maximum": 253402300799,
+            "description": "Future Unix timestamp in seconds. Null removes expiration. Omit on update to preserve the existing deadline."
           }
-        },
+        }
+      },
+      "Grant": {
+        "type": "object",
+        "$ref": "#/components/schemas/GrantFields",
         "required": ["name", "role", "nodes", "domains"],
-        "additionalProperties": false
+        "unevaluatedProperties": false
+      },
+      "GrantPatch": {
+        "type": "object",
+        "$ref": "#/components/schemas/GrantFields",
+        "description": "Switching to viewer defaults to existing. Smart and existing clear previous targets. When switching to exact, supply targets.",
+        "properties": {
+          "revision": { "type": "integer", "minimum": 0, "description": "From GET /api/keys." },
+          "confirm": { "type": "boolean", "description": "Explicit approval of expanded access." }
+        },
+        "required": ["revision"],
+        "minProperties": 2,
+        "dependentSchemas": { "confirm": { "minProperties": 3 } },
+        "unevaluatedProperties": false
+      },
+      "KeyInfo": {
+        "type": "object",
+        "$ref": "#/components/schemas/GrantFields",
+        "properties": {
+          "id": { "type": "string" },
+          "revision": { "type": "integer", "minimum": 0 },
+          "created_at": { "type": "integer" },
+          "revoked_at": { "type": ["integer", "null"] }
+        },
+        "required": ["id", "revision", "created_at", "name", "role", "nodes", "domains", "upstream_policy"],
+        "unevaluatedProperties": false
       },
       "Error": {
         "type": "object",
         "properties": {
           "error": {
             "type": "string"
+          },
+          "expanded": {
+            "type": "array",
+            "items": { "enum": ["role", "nodes", "domains", "upstream_policy", "ips", "expires_at"] }
           },
           "id": {
             "type": "string"

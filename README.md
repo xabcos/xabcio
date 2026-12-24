@@ -66,7 +66,7 @@ cors = ["https://admin.example.com"]
 
 - 「路由」按当前节点和完整主机名展示站点。单条规则点击即可编辑，多条规则展开后按匹配优先级排列。点站点右侧的「+」可沿用主域名新增规则，名称留空时由控制台生成。
 - [站点与规则](docs/routing.md#站点与规则)支持搜索名称、域名、别名、路径及上游。高级规则可从抽屉跳到 TOML 行，表单保存时保留手写策略。
-- 为 Agent 按节点和域名签发[智能授权密钥](docs/control.md#上游授权)。Operator 可以发现并绑定可信服务，其他地址由 Owner 审核发布。
+- 为 Agent 按节点和域名签发[智能授权密钥](docs/control.md#上游授权)。Owner 可直接调整授权，Agent 沿用原密钥。Operator 可以发现并绑定可信服务，其他地址由 Owner 审核发布。
 - 在「路由 → 响应诊断」查看 SSE 和协议升级连接、上游与网关各自返回的 429 和 5xx，以及没有写出状态码的请求。Agent 使用同一份[路由指标](docs/control.md#状态与恢复)。
 - 日常推荐 `access_log = "errors"`。排障时可临时切到 `"all"`，用 `"off"` 关闭。切换[访问日志](docs/routing.md#访问日志)不影响计数和在途连接。
 - 先校验，再写同目录临时文件并原子重命名。管理请求以版本号防止覆盖并发修改。磁盘有外部改动时，先用「从磁盘重载」。路由发布不重启，在途 SSE 和 WebSocket 继续使用原路由。
@@ -108,7 +108,7 @@ python3 tests/upgrade.py target/release/xabcio
 
 集成测试通过本机回环地址、临时自签证书和两个测试上游验证 TLS、客户端证书、管理隔离、路由、CORS、超限上传、429 和 5xx 来源、SSE 首段与取消、WebSocket 帧、缓存、发布冲突、回退和 SIGTERM 宽限期。需要 Python 3、openssl 和支持 HTTP/2 的 curl。
 
-多节点集成测试在本机启动 1 个 Control 和 3 个 Node，验证 mTLS、身份隔离、预览与回执、离线转发、并发冲突、密钥撤销和重启后回滚。若已安装原生 Playwright 和 Chromium，可增加环境变量 `BROWSER_TEST="$PWD/tests/console.cjs"` 运行浏览器交互测试。
+多节点集成测试在本机启动 1 个 Control 和 3 个 Node，验证 mTLS、身份隔离、预览与回执、离线转发、并发冲突、密钥编辑与撤销、会话续期和重启后回滚。若已安装原生 Playwright 和 Chromium，可增加环境变量 `BROWSER_TEST="$PWD/tests/console.cjs"` 运行浏览器交互测试。
 
 升级测试检查长连接在进程退出宽限期内能否完成。实际监听套接字交接需要在 Linux 上使用 `--systemd` 验证，见[受管 Node 热升级](deploy/README.md#受管-node-热升级)。
 

@@ -1,7 +1,11 @@
 //! Small, bounded records. Configuration transitions and their audit events
 //! share one redb commit. Live counters are never persisted here.
-use super::auth::Key;
-use crate::wire::{Result, now};
+use super::{
+    ApiResult,
+    auth::{Key, stale_key},
+    internal,
+};
+use crate::wire::{Answer, Result, now};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -46,6 +50,16 @@ fn record_event(
 }
 
 pub struct Store(Database);
+// Check under the same writer lock as the mutation, including after async validation.
+fn current(txn: &redb::WriteTransaction, id: &str, revision: u64) -> Result<Option<Key>> {
+    let keys = txn.open_table(KEYS)?;
+    let Some(row) = keys.get(id)? else {
+        return Ok(None);
+    };
+    let key: Key = serde_json::from_slice(row.value())?;
+    Ok((key.revision == revision && key.active(now())).then_some(key))
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         OpenOptions::new()
@@ -91,6 +105,48 @@ impl Store {
         }
         Ok(keys)
     }
+    pub fn save_key(&self, key: &Key, previous: Option<u64>, actor: &str) -> ApiResult<()> {
+        tokio::task::block_in_place(|| {
+            let txn = self.0.begin_write().map_err(internal)?;
+            let at = now();
+            let name = key.grant.name.to_lowercase();
+            let (action, check_name) = if let Some(revision) = previous {
+                let old = current(&txn, &key.id, revision)
+                    .map_err(internal)?
+                    .ok_or_else(stale_key)?;
+                ("key.updated", old.grant.name.trim().to_lowercase() != name)
+            } else {
+                ("key.created", true)
+            };
+            if !key.active(at) {
+                return Err(super::bad("授权范围、角色或有效期不合法"));
+            }
+            {
+                let mut keys = txn.open_table(KEYS).map_err(internal)?;
+                if check_name {
+                    // Check every live grant, independent of the console's list limit.
+                    for entry in keys.iter().map_err(internal)? {
+                        let (id, row) = entry.map_err(internal)?;
+                        if id.value() == key.id {
+                            if previous.is_none() {
+                                return Err(stale_key());
+                            }
+                            continue;
+                        }
+                        let other: Key = serde_json::from_slice(row.value()).map_err(internal)?;
+                        if other.active(at) && other.grant.name.trim().to_lowercase() == name {
+                            return Err(Answer::error(409, "已有同名有效密钥"));
+                        }
+                    }
+                }
+                let data = serde_json::to_vec(key).map_err(internal)?;
+                keys.insert(key.id.as_str(), data.as_slice())
+                    .map_err(internal)?;
+            }
+            record_event(&txn, &key.id, action, actor, "", at).map_err(internal)?;
+            txn.commit().map_err(internal)
+        })
+    }
     pub fn revoke_key(&self, key_id: &str, actor: &str) -> Result<Option<Key>> {
         tokio::task::block_in_place(|| -> Result<_> {
             let txn = self.0.begin_write()?;
@@ -107,13 +163,34 @@ impl Store {
             Ok(Some(key))
         })
     }
-    pub fn session(&self, id: &str) -> Result<Option<(String, String)>> {
+    pub fn session(&self, id: &str) -> Result<Option<(String, String, u64)>> {
         let txn = self.0.begin_read()?;
         let table = txn.open_table(SESSIONS)?;
         Ok(table.get(id)?.and_then(|row| {
             let (until, key, digest) = row.value();
-            (until > now()).then(|| (key.to_owned(), digest.to_owned()))
+            (until > now()).then(|| (key.to_owned(), digest.to_owned(), until))
         }))
+    }
+    // A delayed renewal must never recreate a session that has been signed out.
+    pub fn renew_session(&self, id: &str, previous: u64, until: u64) -> Result<bool> {
+        tokio::task::block_in_place(|| {
+            let txn = self.0.begin_write()?;
+            {
+                let mut table = txn.open_table(SESSIONS)?;
+                let Some(row) = table.get(id)? else {
+                    return Ok(false);
+                };
+                let (expiry, key, digest) = row.value();
+                if expiry != previous || expiry <= now() || until <= expiry {
+                    return Ok(false);
+                }
+                let (key, digest) = (key.to_owned(), digest.to_owned());
+                drop(row);
+                table.insert(id, (until, key.as_str(), digest.as_str()))?;
+            }
+            txn.commit()?;
+            Ok(true)
+        })
     }
     pub fn set_session(&self, id: &str, login: Option<(u64, &str, &str)>) -> Result<bool> {
         tokio::task::block_in_place(|| -> Result<_> {
@@ -158,14 +235,25 @@ impl Store {
     }
     // A small history index keeps the common list and rollback queries independent
     // of the size of TOML documents. The latest successful release is per node.
-    pub fn release(&self, r: &super::changes::Release, actor: &str) -> Result<()> {
+    pub fn release(
+        &self,
+        r: &super::changes::Release,
+        actor: &str,
+        grant: Option<&Key>,
+    ) -> Result<bool> {
         let key = r.id.as_str();
         let data = serde_json::to_vec(r)?;
         let view = serde_json::to_vec(&r.view())?;
         let ref_id = serde_json::to_vec(key)?;
         let node = r.node.as_str();
-        tokio::task::block_in_place(|| -> Result<()> {
+        tokio::task::block_in_place(|| -> Result<bool> {
             let txn = self.0.begin_write()?;
+            if let Some(k) = grant
+                && !k.owner()
+                && current(&txn, &k.id, k.revision)?.is_none()
+            {
+                return Ok(false);
+            }
             txn.open_table(CHANGES)?.insert(key, data.as_slice())?;
             txn.open_table(HISTORY)?.insert(key, view.as_slice())?;
             match r.status.as_str() {
@@ -189,7 +277,7 @@ impl Store {
                 now(),
             )?;
             txn.commit()?;
-            Ok(())
+            Ok(true)
         })
     }
     pub fn record(

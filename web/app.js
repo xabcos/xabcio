@@ -50,6 +50,7 @@ $('theme').onclick = () => {
 };
 let state,
   auth = '',
+  sessions = false,
   authError = '',
   index,
   editingRevision,
@@ -70,7 +71,6 @@ function note(text) {
 }
 function describeLogin(message = authError) {
   authError = message;
-  if (!$('rememberRow').hidden) $('authHint').textContent = tr('浏览器仅保存登录会话。使用共享设备时，请取消勾选。');
   $('authError').textContent = problem(authError);
 }
 async function request(path, body, method, bearer = auth) {
@@ -85,22 +85,20 @@ async function request(path, body, method, bearer = auth) {
   if (method) options.method = method;
   const res = await fetch('/api/' + path, options);
   const data = await res.json();
-  if (path === 'me' && res.headers.get('x-xabcio-session') === '1') {
-    $('rememberRow').hidden = false;
-    describeLogin();
+  if (path === 'me') {
+    sessions = res.headers.get('x-xabcio-session') === '1';
+    $('authHint').hidden = sessions;
   }
   if (res.status === 401) {
     auth = '';
-    main.hidden = true;
-    $('logout').hidden = true;
-    for (const dialog of document.querySelectorAll('dialog[open]:not(#auth)')) dialog.close();
     fleet.reset();
     if (!$('auth').open) {
       describeLogin('');
       $('auth').showModal();
-    } else if (path === 'me' && !bearer) throw new Error('请允许此站点使用 Cookie，或取消勾选后重试。');
+    } else if (path === 'me' && sessions) throw new Error('请允许此站点使用 Cookie 后重试。');
   }
-  if (!res.ok) throw new Error(data.error || '请求失败 ' + res.status);
+  if (path !== 'me' && !options.method) await fleet.checkGrant(res.headers.get('x-xabcio-grant'));
+  if (!res.ok) throw Object.assign(new Error(data.error || '请求失败 ' + res.status), { expanded: data.expanded });
   return data;
 }
 const statusNames = { pending: '检测中', up: '可用', mixed: '部分可用', down: '不可达', local: '本地响应' };
@@ -749,9 +747,8 @@ $('access').onsubmit = async (e) => {
   const token = $('token').value.trim();
   $('token').value = '';
   describeLogin('');
-  const remember = !$('rememberRow').hidden && $('remember').checked;
   try {
-    if (remember) await request('session', null, 'POST', token);
+    if (sessions) await request('session', null, 'POST', token);
     else auth = token;
     await refresh(true);
   } catch (e) {
@@ -763,7 +760,7 @@ $('access').onsubmit = async (e) => {
 $('logout').onclick = async () => {
   if (dirty && !(await ask('退出管理', '未保存的编辑将丢失。', '退出'))) return;
   try {
-    if (fleet.active && !auth) await request('session', null, 'DELETE');
+    if (fleet.active) await request('session', null, 'DELETE');
     dirty = false;
     auth = '';
     location.reload();

@@ -153,7 +153,7 @@ pub async fn run(cfg: Settings, owner: String) -> Result<()> {
                 tokio::spawn(async move{
                     let _permit=permit;
                     let Ok(Ok(call))=timeout(Duration::from_secs(5),wire::recv::<Call>(&mut stream)).await else{return};
-                    let response=match hub.handle(call).await{ Ok(v)=>Answer::ok(v),Err(e)=>e };
+                    let response=hub.handle(call).await;
                     let _=timeout(Duration::from_secs(5),wire::send(&mut stream,&response)).await;
                 });
             }
