@@ -306,6 +306,10 @@ policy.status=204
             assert "XABCIO" in guide and "/api/services" in guide and "requires_owner" in guide
             assert "PATCH /api/keys/{id}" in guide and "confirm=true" in guide
             spec = api("/openapi.json", key="")
+            assert "ip_access" in guide and "sync_site" in guide
+            schemas = spec["components"]["schemas"]
+            assert schemas["IpAccess"]["required"] == ["allow_clients", "deny"]
+            assert "deny" in schemas["TcpRule"]["properties"]
             assert spec["paths"]["/api/keys/{id}"]["patch"]["operationId"] == "updateKey"
             assert {"/api/me", "/api/services"} <= spec["paths"].keys() and not any(
                 "/v1/" in p for p in spec["paths"]
@@ -571,7 +575,7 @@ policy.status=204
             assert result["status"] == "applied"
             return api("/api/state?node=gamma")
 
-        create = tcp_change(start, rule=rule)
+        create = tcp_change(start, rule=dict(rule, deny=["192.0.2.8"]))
         api("/api/changes", dict(create, source=start["source"]), status=400)
         api("/api/changes", dict(create, route_id="bogus"), status=400)
         api("/api/changes", tcp_change(start, name="internal"), status=400)
@@ -591,12 +595,15 @@ policy.status=204
         moved = publish_stream(tcp_change(created, name="internal", rule=dict(
             rule, listen=f"127.0.0.1:{other}", balance="round_robin", sni="test.local")))
         assert moved["streams"][0]["sni"] == "test.local"
+        assert moved["streams"][0]["rule"]["deny"] == ["192.0.2.8/32"]  # legacy form omitted deny
         assert "least_active" not in moved["source"]
-        plain = publish_stream(tcp_change(moved, name="internal", rule=rule))
+        plain = publish_stream(tcp_change(moved, name="internal", rule=dict(rule, deny=[])))
+        assert "deny" not in plain["source"]
         assert not plain["streams"][0]["sni"]
         removed = publish_stream(tcp_change(plain, name="internal", delete=True))
         assert "streams" not in removed and start["source"] == removed["source"]
         print("TCP · structured owner edits, first and last listener, move, validation & stale revision OK", flush=True)
+        self.ip_access(op, editor)
         before = api("/api/state?node=beta")
         assert before["streams"][0]["rule"]["timeout_secs"] == 31
         change = dict(node="beta", revision=before["revision"],
@@ -733,6 +740,65 @@ policy.status=204
             assert secret.encode() not in database
             assert secret not in logs
         print("concurrent edits · offline isolation · secret hygiene · OK", flush=True)
+
+    def ip_access(self, op, editor):
+        api = self.api
+        before = api("/api/state?node=beta")
+        target = before["routes"][0]
+        access = dict(allow_clients=["127.0.0.1", "2001:db8::/48"], deny=["192.0.2.8"])
+        body = dict(node="beta", revision=before["revision"], route_id=target["id"], ip_access=access)
+        for key in (op, editor):
+            api("/api/changes", body, key=key, status=403)
+            api("/api/changes", dict(body, patch={"timeout_secs": 23}), key=key, status=403)
+        for fields in (dict(delete=True), dict(source=before["source"]), dict(stream={"delete": True, "name": "beta TCP"}),
+                       dict(ip_access=None), dict(ip_access={"deny": []}), dict(ip_access=dict(access, deny=["invalid"]))):
+            api("/api/changes", dict(body, **fields), status=400)
+        preview = api("/api/changes", dict(body, dry_run=True))
+        assert len(preview["diff"]) == 1 and preview["diff"][0]["after"]["policy"]["deny"] == ["192.0.2.8/32"]
+        assert api("/api/state?node=beta")["source"] == before["source"]
+        draft = api("/api/changes", body)
+        api("/api/changes/" + draft["id"] + "/apply", {})
+        live = api("/api/state?node=beta")
+        assert live["routes"][0]["id"] == target["id"] and "keep comment" in live["source"]
+        assert "192.0.2.8" not in json.dumps(api("/api/state?node=beta", key=op))
+        # Ordinary changes still work. A scoped operator cannot remove a protected
+        # match or take precedence over it via a new route, including an alias.
+        base = dict(node="beta", revision=live["revision"])
+        update = dict(base, route_id=target["id"])
+        check = api("/api/changes", dict(update, patch={"timeout_secs": 62}, dry_run=True), key=op)
+        assert not check["requires_owner"] and "192.0.2.8" not in json.dumps(check)
+        other = dict(name="overlap", host="new.beta.example", path="/private", targets=target["rule"]["targets"])
+        assert not api("/api/changes", dict(base, rule=other, dry_run=True), key=op)["requires_owner"]
+        for item in (dict(update, delete=True), dict(update, patch={"path": "/moved"}),
+                     dict(base, rule=dict(other, aliases=[target["host"]]))):
+            pending = api("/api/changes", item, key=op)
+            assert pending["status"] == "review" and pending["requires_owner"] and "192.0.2.8" not in json.dumps(pending)
+            change = "/api/changes/" + pending["id"]
+            api(change + "/apply", {}, key=op, status=403)
+            api(change, method="DELETE", key=op)
+        api("/api/changes", body, status=409)
+        api("/api/deployments/" + draft["id"] + "/rollback", {"revision": live["revision"]})
+        assert api("/api/state?node=beta")["source"] == before["source"]
+
+        before = api("/api/state?node=gamma")
+        sibling = dict(name="sibling", host="API.gamma.example", aliases=["canary.example"],
+                       path="/preview", targets=target["rule"]["targets"])
+        body = dict(node="gamma", revision=before["revision"], rule=sibling, ip_access=dict(access, sync_site=True))
+        preview = api("/api/changes", dict(body, dry_run=True))
+        assert {d["after"]["path"] for d in preview["diff"]} == {"/", "/preview"}
+        draft = api("/api/changes", body)
+        api("/api/changes/" + draft["id"] + "/apply", {})
+        live = api("/api/state?node=gamma")
+        assert "sync_site" not in live["source"] and live["source"].count("allow_clients") == 2
+        assert live["routes"][1]["rule"]["policy"]["status"] == 204
+        assert live["routes"][2]["aliases"] == ["canary.example"]
+        change = dict(node="gamma", revision=live["revision"], route_id=live["routes"][2]["id"],
+                      patch={"host": "outside.test"}, ip_access=dict(allow_clients=[], deny=["127.0.0.1"], sync_site=True))
+        moved = api("/api/changes", dict(change, dry_run=True))
+        assert {d["after"]["path"] for d in moved["diff"]} == {"/ping", "/preview"}
+        api("/api/deployments/" + draft["id"] + "/rollback", {"revision": live["revision"]})
+        assert api("/api/state?node=gamma")["source"] == before["source"]
+        print("IP access · owner scope, atomic edits, host changes, preview, redaction and rollback OK", flush=True)
 
     def key_edits(self, grant):
         api = self.api

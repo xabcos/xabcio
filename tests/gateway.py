@@ -321,6 +321,8 @@ def checks():
     assert call(edge, "/special", headers={"User-Agent": "Crawler"})[0] == 403
     assert call(edge, "/special", headers={"User-Agent": "Trusted Crawler"})[0] == 204
     assert call(edge, "/specialty")[0] == 200
+    spoofed = {"CF-Connecting-IP": "192.0.2.1", "X-Forwarded-For": "192.0.2.1"}
+    assert call(edge, "/internal", headers=spoofed)[0] == 403
     h = {
         "Origin": "https://console.example",
         "Access-Control-Request-Method": "POST",
@@ -653,6 +655,12 @@ path="/download"
 policy.file="download"
 policy.exact=true
 timeout_secs=1
+[[routes]]
+name="internal"
+host="test.local"
+path="/internal"
+policy.status=204
+policy.allow_clients=["192.0.2.1"]
 """
         Path("test.toml").write_text(source)
         no_token = os.environ.copy()

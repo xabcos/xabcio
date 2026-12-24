@@ -18,6 +18,8 @@ targets = ["127.0.0.1:5443"]
 cors = ["https://admin.example.com", "https://manage.example.com"]
 timeout_secs = 3600
 max_body_mib = 200
+# policy.allow_clients = ["192.0.2.0/24", "2001:db8::1"]
+# policy.deny = ["192.0.2.8"]  # 拒绝优先，同时检查客户端与直连地址
 
 [[routes]]
 name = "配置管理"

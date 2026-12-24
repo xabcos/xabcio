@@ -99,16 +99,18 @@ Owner 和智能授权的 Agent 可通过 `GET /api/services?node=east` 查看各
 
 ### 预览与发布
 
+Owner 可通过 `POST /api/changes` 指定 `node`、`revision`、`route_id` 和 `ip_access`，仅更新 HTTP 的两份 IP 列表。也可随 `rule` 或 `patch` 一并提交。两份列表必须同时给出，空数组清空对应列表。可选的 `ip_access.sync_site` 只作用于本次变更，默认关闭。先用 `dry_run=true` 查看差异，核对[作用范围](routing.md#ip-访问控制)。单机模式在 `/api/validate` 和 `/api/config` 的 `edit` 中传 `index` 和 `ip_access`。旧配置无需迁移。使用新表单和 TCP 拒绝列表前，建议将 Control、管理入口和目标 Node 一并升级至 0.5.2。
+
 完整协议见 [Agent 指南](../web/llms.txt) 与 [OpenAPI](../web/openapi.json)。从 `GET /api/me` 和 `GET /api/nodes` 开始。对一个节点提交带 `revision` 的变更。`dry_run=true` 不保存草稿，也不修改配置。
 
-- `validation=static` 表示 Control 仅做静态检查。未登记的上游不会发给节点解析。保存后状态为 `review`，只有 Owner 能核对域名、路径和地址并批准发布。批准仅针对这次变更，不自动登记服务。
+- `validation=static` 表示 Control 仅做静态检查。除未登记上游外，受限密钥删除带 IP 限制的规则，改动其域名、别名或路径，或添加可能优先匹配的规则，也需要 Owner 审核。按路径前缀保守判断正则规则。不同主机名下通配规则的优先级也会纳入检查。只调整超时等参数仍按原有授权处理。未登记的上游不会发给节点解析。保存后状态为 `review`，只有 Owner 能核对域名、路径和地址并批准发布。批准仅针对这次变更，不自动登记服务。
 - `validation=node` 表示节点已校验配置。若 `requires_owner=true`，请将草稿 ID 交给 Owner。Operator 在发布和回滚时仍需满足绑定限制。清单撤销授权后要重新预览，不能沿用此前的授权发布。升级后旧密钥回滚也会检查恢复的绑定，超出权限时请由 Owner 回滚。
 
 仅节点确认生效后标为 `applied`，重复请求同一已完成的发布 ID 不会再次写入。节点断线时检查 `GET /api/changes/{id}`，避免重新提交。节点重新连接后，Control 比较实际运行文档与前后版本确定最终状态。版本冲突要先刷新。回滚仅适用于当前最新成功版本，按新发布记录，不改写旧历史。多个节点分别发布，允许逐台观察和回切。
 
 Control 在发送前跳过等待方已超时的排队命令。已经发出的发布仍会等待节点回执或通过后续状态报告核对。收到 503 时，先查询原变更 ID，避免重复发布。
 
-路由首次通过结构化操作编辑时会写入稳定 ID。旧 TOML 无需批量迁移。Owner 调整完整配置时，若已有路由重新排序或在已有路由前插入规则，点击「校验」会预览前后顺序。变更详情中的 `before.route_order` 和 `after.route_order` 按配置顺序列出各自版本的路由 ID 和名称。单独删除或在末尾追加规则只显示规则本身的差异。请核对同优先级的重叠规则，先匹配者生效。
+首次通过 `rule` 或 `patch` 编辑时会写入稳定 ID。单独修改 IP 列表保留原 ID 和写法。旧 TOML 无需批量迁移。Owner 调整完整配置时，若已有路由重新排序或在已有路由前插入规则，点击「校验」会预览前后顺序。变更详情中的 `before.route_order` 和 `after.route_order` 按配置顺序列出各自版本的路由 ID 和名称。单独删除或在末尾追加规则只显示规则本身的差异。请核对同优先级的重叠规则，先匹配者生效。
 
 热更新允许修改路由和 `gateway.access_log`。监听地址、身份、文件映射和证书路径由节点本机配置。配置编辑前保持私钥、业务令牌和其他秘密在配置正文之外。发布会保存 TOML 历史，请同样保护数据库和备份。
 

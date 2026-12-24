@@ -184,7 +184,8 @@ function ruleRow({ route: r, index }, single) {
   const p = r.rule.policy || {};
   const match = node('span', 'domain', r.path);
   match.append(node('small', '', p.exact ? tr('精确') : p.pattern != null ? tr('正则') + ' · ' + p.pattern : tr('前缀')));
-  const symbol = p.trusted_only ? 'shield' : single ? 'browser' : 'branch';
+  const restricted = p.trusted_only || p.allow_clients?.length || p.deny?.length;
+  const symbol = restricted ? 'shield' : single ? 'browser' : 'branch';
   const subtitle = single && r.name !== r.host && r.name !== r.host + r.path ? r.name : '';
   const name = rowTitle(symbol, single ? r.host : r.name, r.aliases, subtitle);
   return makeRow(name, match, destination(r.rule), () => openRoute(index));
@@ -505,6 +506,25 @@ function ask(title, text, ok, ...args) {
 }
 const editor = $('editForm');
 const fields = editor.elements;
+const lines = (s) => s.split('\n').map((x) => x.trim()).filter(Boolean);
+const fieldText = (key, v) => Array.isArray(v) ? v.join(key === 'aliases' ? ' ' : '\n') : String(v ?? '');
+function ipSummary() {
+  const allow = lines(fields.allow_clients.value).length, deny = lines(fields.deny.value).length;
+  return allow || deny ? tr('允许 {0} · 拒绝 {1}', allow, deny) : tr('无 IP 限制');
+}
+function showIpSummary() {
+  $('ipSummary').textContent = ipSummary();
+  $('editError').textContent = '';
+}
+fields.allow_clients.oninput = fields.deny.oninput = showIpSummary;
+function siteRules() {
+  const host = fields.host.value.trim().toLowerCase();
+  return state.routes.filter((r, i) => i !== index && !r.rule.policy?.acme && r.host.toLowerCase() === host);
+}
+function syncOption() {
+  $('syncSite').checked = false;
+  $('syncSiteField').hidden = tcpView || $('ipAccess').hidden || !!state.routes[index]?.rule.policy?.acme || !siteRules().length;
+}
 function showSni() {
   const hidden = !tcpView || fields.mode.value !== 'sni';
   $('sniField').hidden = fields.sni.disabled = hidden;
@@ -533,8 +553,7 @@ function openRoute(i, host = '') {
   }
   for (const el of editor.querySelectorAll('[name]')) {
     el.disabled = readOnly || !!el.closest('[data-http][hidden], [data-tcp][hidden]');
-    const value = rule[el.name] ?? '';
-    el.value = Array.isArray(value) ? value.join(el.name === 'aliases' ? ' ' : '\n') : value;
+    el.value = fieldText(el.name, rule[el.name]);
   }
   fields.namedItem('name').required = tcpView;
   fields.mode.value = rule.sni ? 'sni' : 'tcp';
@@ -546,6 +565,14 @@ function openRoute(i, host = '') {
   $('limitField').hidden = tcpView || !!local;
   fields.targets.required = !local;
   const policy = rule.policy;
+  $('ipAccess').hidden = readOnly || !fleet.owner;
+  $('ipAccess').open = false;
+  for (const key of ['allow_clients', 'deny']) {
+    fields[key].disabled = $('ipAccess').hidden;
+    fields[key].value = fieldText(key, (tcpView ? rule : policy)?.[key]);
+  }
+  showIpSummary();
+  syncOption();
   $('pathLabel').textContent = policy?.exact ? tr('精确路径') : tr('路径前缀');
   $('advanced').hidden = tcpView ? !r : !policy;
   $('policyHint').hidden = !policy;
@@ -559,6 +586,7 @@ function openRoute(i, host = '') {
       policy.status ? 'HTTP ' + policy.status : '',
       policy.max_body_kib ? tr('{0} KiB 请求上限', policy.max_body_kib) : '',
       policy.public_cache ? tr('公开缓存') : '',
+      policy.trusted_only ? tr('仅限受信代理') : '',
     ].filter(Boolean);
     $('policyHint').textContent =
       (labels.length ? labels.join(' · ') + (i18n.isEnglish() ? '. ' : '。') : '') + tr('保存时保留高级策略，可在 TOML 中编辑。');
@@ -601,7 +629,8 @@ function nameHint() {
   const host = form.host.value.trim(), path = form.path.value.trim();
   form.namedItem('name').placeholder = host && path ? tr('自动 · {0}', automaticName(host, path)) : tr('留空自动生成');
 }
-$('editForm').elements.host.oninput = $('editForm').elements.path.oninput = nameHint;
+fields.host.oninput = () => { nameHint(); syncOption(); };
+fields.path.oninput = nameHint;
 async function update(path, body = {}, inDrawer = false) {
   if (saving) return;
   saving = true;
@@ -623,8 +652,10 @@ async function update(path, body = {}, inDrawer = false) {
     sync(res);
     note(tr('版本 {0} 已生效', res.version));
   } catch (e) {
-    if (inDrawer) $('editError').textContent = problem(e.message);
-    else if (state) {
+    if (inDrawer) {
+      $('editError').textContent = problem(e.message);
+      $('editError').scrollIntoView({ block: 'nearest' });
+    } else if (state) {
       state.validation = { error: e.message };
       describeDraft();
     }
@@ -633,26 +664,27 @@ async function update(path, body = {}, inDrawer = false) {
     action.disabled = !inDrawer && !dirty;
   }
 }
-const lines = (s) => s.split('\n').map((x) => x.trim()).filter(Boolean);
 editor.onsubmit = async (e) => {
   e.preventDefault();
   $('editError').textContent = '';
-  const rule = Object.fromEntries(new FormData(e.target));
+  const { allow_clients = '', deny = '', ...rule } = Object.fromEntries(new FormData(e.target));
+  const access = { allow_clients: lines(allow_clients), deny: lines(deny) };
+  const current = !tcpView && state.routes[index]?.rule;
+  const unchanged = current && Object.entries(rule).every(([k, v]) => v === fieldText(k, current[k]));
   rule.targets = lines(rule.targets);
   if (tcpView) {
     const previous = state.streams[index]?.name;
     const listen = rule.listen.trim();
-    const clients = lines(rule.allow_clients);
     const bind = /^(\d{1,3}(?:\.\d{1,3}){3}|\[[\da-f:.]+(?:%\d+)?\]):(\d{1,5})$/i.exec(listen);
     if (!bind || Number(bind[2]) < 1 || Number(bind[2]) > 65535) {
       $('editError').textContent = tr('请填写本机 IP 和端口，例如 127.0.0.1:9000 或 [::1]:9000。');
       return fields.listen.focus();
     }
-    if (!clients.length && /^(0\.0\.0\.0|\[[0:.]+(?:%\d+)?\])$/.test(bind[1]) &&
-        !(await ask('确认监听范围', '「{0}」将监听所有网络接口，且未限制客户端来源。', '确认发布', listen))) return;
+    if (!access.allow_clients.length && /^(0\.0\.0\.0|\[[0:.]+(?:%\d+)?\])$/.test(bind[1]) &&
+        !(await ask('确认监听范围', '「{0}」将监听所有网络接口，允许列表为空。', '确认发布', listen))) return;
     const stream = { name: previous, rule: {
       name: rule.name.trim(), listen, targets: rule.targets, balance: rule.balance,
-      sni: rule.sni?.trim(), allow_clients: clients, connect_secs: Number(rule.connect_secs),
+      sni: rule.sni?.trim(), ...access, connect_secs: Number(rule.connect_secs),
       timeout_secs: Number(rule.idle), max_connections: Number(rule.max_connections),
     } };
     return update('config', { stream }, true);
@@ -662,7 +694,22 @@ editor.onsubmit = async (e) => {
   if (!rule.name) rule.name = automaticName(rule.host, rule.path);
   rule.cors = lines(rule.cors);
   for (const k of ['timeout_secs', 'max_body_mib']) rule[k] = Number(rule[k]);
-  update('config', { edit: { index, rule } }, true);
+  const edit = { index, rule };
+  const sync = $('syncSite').checked;
+  const changed = Object.keys(access).some((k) => fieldText(k, access[k]) !== fieldText(k, current?.policy?.[k]));
+  if (fleet.owner && (sync || changed)) {
+    if (current?.policy?.acme && (access.allow_clients.length || access.deny.length) &&
+        !(await ask('ACME 验证', '限制验证路径的来源可能导致证书续期失败。仍要发布吗？', '确认发布'))) return;
+    if (sync) {
+      const paths = [rule, ...siteRules()].map((r) =>
+        [r.path, r.name, ...r.aliases].join(' · '));
+      if (!(await ask('同步 IP 访问控制', '将覆盖 {0} 下 {1} 条规则的允许和拒绝列表，包含别名，跳过 ACME 验证。\n{2}\n\n{3}',
+        '确认发布', rule.host, paths.length, ipSummary(), paths.join('\n')))) return;
+    }
+    edit.ip_access = { ...access, sync_site: sync };
+    if (unchanged) delete edit.rule;
+  }
+  update('config', { edit }, true);
 };
 $('remove').onclick = async () => {
   if (tcpView) {

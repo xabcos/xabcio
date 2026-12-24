@@ -18,6 +18,12 @@
 
     {"node":"ID","revision":"CURRENT","route_id":"ROUTE","patch":{"timeout_secs":120},"dry_run":true}
 
+   仅 Owner 可修改 IP 访问控制。普通密钥看不到列表，切勿将缺失字段当作空列表。先从节点状态读取现有值。HTTP 用顶层 ip_access 完整替换两份列表，均必填，[] 表示清空。可以同时提交 rule 或 patch。仅在用户明确要求整站同步时设置 sync_site=true，核对同一节点上最终主域名相同的所有现有路径和别名。同步跳过 ACME 验证规则，新规则不会继承。删除、移动或覆盖受限路径的草稿也需要 Owner 审核。
+
+    {"node":"ID","revision":"CURRENT","route_id":"ROUTE","ip_access":{"allow_clients":["192.0.2.0/24"],"deny":["192.0.2.8"]},"dry_run":true}
+
+   支持 IPv4、IPv6 或 CIDR。拒绝优先，允许列表为空时放行其余来源。HTTP 允许列表查客户端，拒绝列表同时查客户端和直连地址。仅受信代理可通过 CF-Connecting-IP 提供客户端地址。TCP 在 stream.rule 中设置 allow_clients 和 deny，仅查直连地址。TCP 拒绝列表要求 Node 0.5.2+，修改时省略 deny 会保留旧值。
+
 5. 向用户说明影响的节点、域名和差异。Owner 预览若包含 `before.route_order` 和 `after.route_order`，请按 ID 和名称核对调序与插入位置。同优先级的重叠规则由排在前面的规则处理。需要保留草稿时将 dry_run 改为 false。新建使用 rule，删除使用 route_id 和 delete=true。一次只提交一个节点的一个操作。
 6. 检查保存结果。validation=static 仅表示 Control 静态检查通过。若 requires_owner=true 或 status=review，请把草稿 ID、域名和地址交给 Owner 审核，停止发布。Viewer 只读，Editor 只提交草稿，Operator 经授权可发布自己的普通草稿。
 7. 经授权后调用 `POST /api/changes/{id}/apply`。以 `GET /api/changes/{id}` 的状态和重新读取的路由为准。仅 applied 代表已生效。回滚需要明确授权，调用 `POST /api/deployments/{id}/rollback`，请求体传当前 revision。仅当节点仍运行该配置时可回滚，恢复的绑定仍须符合当前授权。
@@ -28,6 +34,9 @@
    409 带 expanded 时，先向 Owner 说明扩大的范围。只有得到明确授权后，才可在同一版本、同一变更上追加 confirm=true。其他冲突重新读取，禁止自动覆盖。
 
 ## English
+
+- IP access control is owner-only. Scoped keys cannot see the lists. Never infer an empty list from a missing field. Read the current state first. For HTTP, send top-level ip_access with both allow_clients and deny to POST /api/changes as shown above. Each list replaces its previous value. Use [] to clear it. You can include rule or patch in the same change. Only use sync_site=true with explicit approval to replace both lists on all existing rules on the same node with the same final primary host (case-insensitive). Review every affected path and alias. Sync skips ACME challenge rules. Future rules do not inherit this change. Removing, moving or shadowing protected paths also requires owner review.
+- Use IPv4 or IPv6 addresses or CIDR blocks. Deny takes precedence. An empty allowlist permits all other sources. HTTP checks the client IP against both lists and the direct peer against deny. Only trusted proxies can supply CF-Connecting-IP. TCP checks the direct peer only. Use stream.rule.allow_clients and stream.rule.deny. TCP deny requires Node 0.5.2 or later. Omitting deny on edit preserves its value.
 
 - Only the owner manages keys. `GET /api/keys` lists up to 500 active keys, newest first. `DELETE /api/keys/{id}` removes the key and its sessions immediately and preserves the audit event. Repeating the deletion returns 404.
 - Create with `POST /api/keys`. Active names must be unique ignoring case and surrounding whitespace. The token is returned once.

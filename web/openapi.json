@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "XABCIO",
-    "version": "0.5.1"
+    "version": "0.5.2"
   },
   "security": [
     {
@@ -1025,6 +1025,27 @@
         "required": ["name", "host", "path", "targets"],
         "additionalProperties": false
       },
+      "IpList": {
+        "type": "array",
+        "items": { "type": "string", "minLength": 1 },
+        "description": "IPv4 or IPv6 addresses and CIDR blocks. A single address represents a /32 or /128 network.",
+        "examples": [["192.0.2.8", "2001:db8::/48"]]
+      },
+      "IpAccess": {
+        "type": "object",
+        "description": "Owner only. Replace both lists on an HTTP route. Use route_id alone for an IP-only edit or include rule or patch. An empty list clears that restriction.",
+        "required": ["allow_clients", "deny"],
+        "additionalProperties": false,
+        "properties": {
+          "allow_clients": { "$ref": "#/components/schemas/IpList", "description": "Client IPs. Empty permits all sources except those denied." },
+          "deny": { "$ref": "#/components/schemas/IpList", "description": "Block the client IP or direct peer even if the client is allowed." },
+          "sync_site": {
+            "type": "boolean",
+            "default": false,
+            "description": "Also replace both lists on existing routes on this node with the same final primary host, ignoring case. ACME challenge rules are excluded and can only be edited individually. Aliases inherit their own rule. Future routes do not inherit this edit."
+          }
+        }
+      },
       "Change": {
         "type": "object",
         "properties": {
@@ -1043,6 +1064,7 @@
           "patch": {
             "$ref": "#/components/schemas/Patch"
           },
+          "ip_access": { "$ref": "#/components/schemas/IpAccess" },
           "rule": {
             "$ref": "#/components/schemas/Rule"
           },
@@ -1058,6 +1080,10 @@
         "required": ["node", "revision"],
         "additionalProperties": false,
         "oneOf": [
+          {
+            "required": ["route_id", "ip_access"],
+            "not": { "anyOf": [{ "required": ["rule"] }, { "required": ["patch"] }] }
+          },
           { "required": ["stream"] },
           { "required": ["patch"] },
           { "required": ["rule"] },
@@ -1069,6 +1095,7 @@
           "delete": ["route_id"]
         },
         "dependentSchemas": {
+          "ip_access": { "not": { "anyOf": [{ "required": ["stream"] }, { "required": ["delete"] }, { "required": ["source"] }] } },
           "stream": { "not": { "required": ["route_id"] } },
           "source": { "not": { "required": ["route_id"] } }
         }
@@ -1253,7 +1280,8 @@
           "sni": { "type": ["string", "null"], "description": "Exact hostname for TLS passthrough. Omit for raw TCP." },
           "targets": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 64, "uniqueItems": true },
           "balance": { "enum": ["round_robin", "least_active"], "default": "round_robin" },
-          "allow_clients": { "type": "array", "items": { "type": "string" }, "description": "Client CIDRs. Empty allows all sources." },
+          "allow_clients": { "$ref": "#/components/schemas/IpList", "description": "Direct peers. Empty permits all sources except those denied." },
+          "deny": { "$ref": "#/components/schemas/IpList", "description": "Denied direct peers take precedence. Omit to preserve an existing denylist. Use [] to clear it. Requires node 0.5.2 or later." },
           "connect_secs": { "type": "integer", "minimum": 1, "maximum": 300, "default": 10 },
           "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 3600 },
           "max_connections": { "type": "integer", "minimum": 0, "default": 0 }

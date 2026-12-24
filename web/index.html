@@ -256,9 +256,6 @@
           </select></label>
           <details data-tcp id="tcpAdvanced" hidden>
             <summary>高级配置</summary>
-            <label>允许来源（CIDR）<textarea name="allow_clients" rows="2" placeholder="10.0.0.0/24" spellcheck="false"></textarea>
-              <small>每行一个网段，留空允许所有来源。</small>
-            </label>
             <div class="pair">
               <label>建连超时（秒）<input name="connect_secs" type="number" required min="1" max="300" /></label>
               <label>空闲超时（秒）<input name="idle" type="number" required min="1" max="86400" /></label>
@@ -284,6 +281,15 @@
             ></textarea>
             <small>每行一个完整的来源。留空沿用上游响应，单独填写 * 允许所有来源。</small></label
           >
+          <details id="ipAccess" hidden>
+            <summary>IP 访问控制<span id="ipSummary"></span></summary>
+            <small>每行一个 IP 或 CIDR。拒绝优先，允许列表留空时放行其余来源。</small>
+            <label>允许来源<textarea name="allow_clients" rows="2" placeholder="10.0.0.0/24" spellcheck="false"></textarea></label>
+            <label>拒绝来源<textarea name="deny" rows="2" placeholder="2001:db8::1" spellcheck="false"></textarea></label>
+            <small data-http>允许列表检查客户端 IP。拒绝列表同时检查客户端和直连地址，请留意 CDN 出口。</small>
+            <small data-tcp hidden>只检查直连地址。已建立的连接不受影响。</small>
+            <label id="syncSiteField" hidden><input type="checkbox" id="syncSite" />同步到本站其他现有规则</label>
+          </details>
           <div id="nodeDetail"></div>
           <div id="advanced" hidden>
             <div id="policyHint"></div>

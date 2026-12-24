@@ -419,12 +419,118 @@ balance="least_active"
     }
 
     #[test]
+    fn ip_edit_scopes_and_preserves_policy_forms() {
+        let original = BASE
+            .replace(
+                "policy.exact = true\npolicy.status = 204",
+                "policy = { exact = true, status = 204 }",
+            )
+            .replace(
+                "name = \"models\"\nhost = \"api",
+                "name = \"models\"\nhost = \"API",
+            );
+        let edit = |source: &str, sync: bool, clear: bool| {
+            let mut access =
+                serde_json::json!({"allow_clients": [], "deny": [], "sync_site": sync});
+            if !clear {
+                access["allow_clients"] = serde_json::json!(["192.0.2.33/24", "2001:db8::1"]);
+                access["deny"] = serde_json::json!(["192.0.2.8", "2001:db8:1::/48"]);
+            }
+            serde_json::from_value::<Edit>(serde_json::json!({"index": 1, "ip_access": access}))
+                .unwrap()
+                .apply(source)
+                .unwrap()
+        };
+        let single = edit(&original, false, false);
+        assert_eq!(single.matches("allow_clients").count(), 1);
+        let all = edit(&original, true, false);
+        assert!(all.contains("# custom note"));
+        let snap = build(&all).unwrap();
+        assert!(snap.routes[0].rule.policy.deny.is_empty());
+        let proxy = "10.0.0.1".parse().unwrap();
+        let good = "192.0.2.7".parse().unwrap();
+        let bad = "192.0.2.8".parse().unwrap();
+        for route in &snap.routes[1..] {
+            let p = &route.rule.policy;
+            assert!(p.permits(proxy, good, true));
+            assert!(!p.permits(bad, good, true));
+            assert!(!p.permits(proxy, bad, true));
+            assert!(!p.permits(proxy, proxy, false));
+            assert!(p.permits(proxy, "2001:db8::1".parse().unwrap(), true));
+            assert!(!p.permits(proxy, "2001:db8::2".parse().unwrap(), true));
+        }
+        let cleared = edit(&all, true, true);
+        assert!(!cleared.contains("allow_clients") && !cleared.contains("deny"));
+        let expected = build(&original.replace("deny = [\"192.0.2.0/24\"]", "")).unwrap();
+        for (a, b) in build(&cleared).unwrap().routes.iter().zip(&expected.routes) {
+            assert!(a.rule == b.rule);
+        }
+    }
+
+    #[test]
+    fn ip_sync_preserves_comments_and_skips_acme() {
+        let source = BASE
+            .replace("[gateway]", "[gateway]\nacme_root = \"challenges\"")
+            .replace(
+                "deny = [\"192.0.2.0/24\"]",
+                r#"
+allow_clients = [
+    "192.0.2.1", # first
+]
+# exempt one address
+deny = ["192.0.2.2"] # keep this
+[[routes]]
+name = "challenge"
+host = "api.example.com"
+path = "/.well-known/acme-challenge/"
+policy.acme = true"#,
+            );
+        let edit = |index, sync| {
+            serde_json::from_value::<Edit>(serde_json::json!({
+            "index":index, "ip_access":{"allow_clients":["192.0.2.1/32"], "deny":["192.0.2.3"], "sync_site":sync}
+        })).unwrap().apply(&source)
+        };
+        let out = edit(1, true).unwrap();
+        assert!(out.contains("\"192.0.2.1\", # first"));
+        assert!(out.contains("# exempt one address\ndeny = [\"192.0.2.3/32\"] # keep this"));
+        let snapshot = build(&out).unwrap();
+        assert!(!snapshot.routes[2].rule.policy.restricts_ip());
+        assert!(edit(2, true).is_err());
+        assert!(
+            build(&edit(2, false).unwrap()).unwrap().routes[2]
+                .rule
+                .policy
+                .restricts_ip()
+        );
+    }
+
+    #[test]
+    fn ip_edit_requires_complete_lists_and_bounds_expansion() {
+        for bad in [
+            r#"{"deny":[]}"#,
+            r#"{"allow_clients":[]}"#,
+            r#"{"allow_clients":[""],"deny":[]}"#,
+            r#"{"allow_clients":["10.0.0.0/33"],"deny":[]}"#,
+            r#"{"allow_clients":[],"deny":["::/129"]}"#,
+            r#"{"allow_clients":[],"deny":[],"sync":true}"#,
+        ] {
+            assert!(serde_json::from_str::<crate::config::IpAccess>(bad).is_err());
+        }
+        let op: Edit = serde_json::from_value(serde_json::json!({"index": 1, "ip_access": {
+            "allow_clients": vec!["2001:db8::1"; 6000], "deny": [], "sync_site":true
+        }}))
+        .unwrap();
+        assert_eq!(op.apply(BASE).unwrap_err(), "配置不能超过 256 KiB");
+    }
+
+    #[test]
     fn table_edit_preserves_handwritten_policy_and_comments() {
         let mut rule = build(BASE).unwrap().routes[1].rule.clone();
         assert!(
             Edit {
                 index: Some(1),
                 rule: Some(rule.clone()),
+                ip_access: None,
             }
             .apply(BASE)
             .is_err()
@@ -435,6 +541,7 @@ balance="least_active"
         let edited = Edit {
             index: Some(1),
             rule: Some(rule),
+            ip_access: None,
         }
         .apply(BASE)
         .unwrap();

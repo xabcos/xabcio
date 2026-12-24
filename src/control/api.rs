@@ -218,8 +218,13 @@ impl Hub {
                 if !c.query.is_empty() {
                     return Err(bad("请在请求体指定 node"));
                 }
-                let p: Proposal = serde_json::from_value(c.body)
-                    .map_err(|_| bad("需要 node、revision 和一项合法变更"))?;
+                let p: Proposal = serde_json::from_value(c.body).map_err(|e| {
+                    if e.to_string() == crate::policy::INVALID_IP {
+                        bad(crate::policy::INVALID_IP)
+                    } else {
+                        bad("需要 node、revision 和一项合法变更")
+                    }
+                })?;
                 self.propose(&k, p).await
             }
             ("GET", ["changes" | "deployments"]) => {

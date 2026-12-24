@@ -9,6 +9,62 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, net::IpAddr};
 
+pub const INVALID_IP: &str = "请输入有效的 IP 地址或 CIDR";
+
+// Parse once on publication. Both protocols compare canonical peer addresses.
+#[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "Vec<String>")]
+pub struct IpList(Vec<IpNet>);
+
+impl TryFrom<Vec<String>> for IpList {
+    type Error = &'static str;
+
+    fn try_from(values: Vec<String>) -> Result<Self, Self::Error> {
+        values
+            .iter()
+            .map(|s| network(s).ok_or(INVALID_IP))
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+}
+
+fn network(s: &str) -> Option<IpNet> {
+    // Existing CIDRs keep their address family. Do not silently widen an
+    // IPv6 allowlist to IPv4 when loading an older configuration.
+    let s = s.trim();
+    s.parse::<IpNet>().map(|net| net.trunc()).ok().or_else(|| {
+        s.parse::<IpAddr>()
+            .ok()
+            .map(|ip| IpNet::from(ip.to_canonical()))
+    })
+}
+
+impl IpList {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.0.iter().any(|net| net.contains(&ip))
+    }
+
+    pub fn allows(&self, client: IpAddr) -> bool {
+        self.is_empty() || self.contains(client)
+    }
+
+    pub fn array(&self) -> toml_edit::Array {
+        self.0.iter().map(ToString::to_string).collect()
+    }
+
+    pub fn matches(&self, values: &toml_edit::Array) -> bool {
+        self.0
+            .iter()
+            .copied()
+            .map(Some)
+            .eq(values.iter().map(|v| v.as_str().and_then(network)))
+    }
+}
+
 #[derive(Default, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
@@ -22,8 +78,8 @@ pub struct Policy {
     pub acme: bool,
     pub redirect: Option<String>,
     pub status: Option<u16>,
-    pub allow_clients: Vec<IpNet>,
-    pub deny: Vec<IpNet>,
+    pub allow_clients: IpList,
+    pub deny: IpList,
     pub trusted_only: bool,
     pub allow_ua: Option<String>,
     pub deny_ua: Option<String>,
@@ -36,6 +92,10 @@ pub struct Policy {
 }
 
 impl Policy {
+    pub fn restricts_ip(&self) -> bool {
+        self.trusted_only || !self.allow_clients.is_empty() || !self.deny.is_empty()
+    }
+
     pub fn empty(&self) -> bool {
         *self == Self::default()
     }
@@ -93,12 +153,9 @@ impl Policy {
     }
     pub fn permits(&self, remote: IpAddr, client: IpAddr, trusted: bool) -> bool {
         (!self.trusted_only || trusted)
-            && !self
-                .deny
-                .iter()
-                .any(|ip| ip.contains(&remote) || ip.contains(&client))
-            && (self.allow_clients.is_empty()
-                || self.allow_clients.iter().any(|ip| ip.contains(&client)))
+            && !self.deny.contains(client)
+            && (remote == client || !self.deny.contains(remote))
+            && self.allow_clients.allows(client)
     }
 }
 
@@ -154,14 +211,7 @@ impl Compiled {
         })
     }
     pub fn matches(&self, rule: &Rule, path: &str) -> bool {
-        if rule.policy.exact {
-            return path == rule.path;
-        }
-        let Some(rest) = path.strip_prefix(&rule.path) else {
-            return false;
-        };
-        (rule.path.ends_with('/') || rest.is_empty() || rest.starts_with('/'))
-            && self.pattern.as_ref().is_none_or(|re| re.is_match(path))
+        rule.matches_path(path) && self.pattern.as_ref().is_none_or(|re| re.is_match(path))
     }
     pub fn blocks(&self, headers: &HeaderMap) -> bool {
         let Some(deny) = &self.deny_ua else {

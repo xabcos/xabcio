@@ -1,4 +1,7 @@
-use crate::{policy::Policy, tls::Site};
+use crate::{
+    policy::{IpList, Policy},
+    tls::Site,
+};
 use http::{HeaderMap, uri::Authority};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -262,14 +265,112 @@ impl Rule {
     pub fn domains(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.host.as_str()).chain(self.aliases.iter().map(String::as_str))
     }
+    // The regular expression, if any, can only narrow this path match.
+    pub fn matches_path(&self, path: &str) -> bool {
+        if self.policy.exact {
+            return path == self.path;
+        }
+        path.strip_prefix(&self.path).is_some_and(|rest| {
+            self.path.ends_with('/') || rest.is_empty() || rest.starts_with('/')
+        })
+    }
 }
 
-// Patch only the selected table. Preserve surrounding comments and handwritten settings.
+// Both lists are required: clearing either list is an explicit decision.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpAccess {
+    allow_clients: IpList,
+    deny: IpList,
+    #[serde(default)]
+    sync_site: bool,
+}
+
+impl IpAccess {
+    // An omitted access edit is distinct from null. Standalone edits with
+    // only an index are deletions, so never silently drop a malformed edit.
+    pub fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        Self::deserialize(d).map(Some)
+    }
+
+    fn apply(self, entries: &mut ArrayOfTables, index: usize) -> Result<(), String> {
+        let acme = |r: &Table| {
+            r.get("policy")
+                .and_then(|p| p.get("acme"))
+                .and_then(Item::as_bool)
+                == Some(true)
+        };
+        let selected = entries.get(index).ok_or("路由不存在")?;
+        if self.sync_site && acme(selected) {
+            return Err("ACME 验证规则只能单独修改".into());
+        }
+        let host = selected
+            .get("host")
+            .and_then(Item::as_str)
+            .ok_or("路由不存在")?
+            .to_owned();
+        let fields = [("allow_clients", self.allow_clients), ("deny", self.deny)];
+        // Bound expansion before copying a large list across many paths.
+        let fields = fields.map(|(key, ips)| (key, ips.array(), ips));
+        let size: usize = fields
+            .iter()
+            .filter(|(_, a, _)| !a.is_empty())
+            .map(|(_, a, _)| a.to_string().len())
+            .sum();
+        let mut remaining = MAX_CONFIG;
+        for (i, row) in entries.iter_mut().enumerate() {
+            if i != index
+                && !(self.sync_site
+                    && !acme(row)
+                    && row
+                        .get("host")
+                        .and_then(Item::as_str)
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&host)))
+            {
+                continue;
+            }
+            remaining = remaining.checked_sub(size).ok_or("配置不能超过 256 KiB")?;
+            if !row.contains_key("policy") && size == 0 {
+                continue;
+            }
+            let policy = row
+                .entry("policy")
+                .or_insert_with(|| {
+                    let mut table = Table::new();
+                    table.set_dotted(true);
+                    Item::Table(table)
+                })
+                .as_table_like_mut()
+                .ok_or("路由策略无效")?;
+            for (key, values, ips) in &fields {
+                if values.is_empty() {
+                    policy.remove(key);
+                } else if let Some(old) = policy.get_mut(key).and_then(Item::as_array_mut) {
+                    if !ips.matches(old) {
+                        let decor = old.decor().clone();
+                        *old = values.clone();
+                        *old.decor_mut() = decor;
+                    }
+                } else {
+                    policy.insert(key, toml_edit::value(values.clone()));
+                }
+            }
+            if policy.is_empty() {
+                row.remove("policy");
+            }
+        }
+        Ok(())
+    }
+}
+
+// Patch only the selected fields. Preserve surrounding comments and handwritten settings.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
     pub index: Option<usize>,
     pub rule: Option<Rule>,
+    #[serde(default, deserialize_with = "IpAccess::present")]
+    pub ip_access: Option<IpAccess>,
 }
 
 impl Edit {
@@ -283,6 +384,7 @@ impl Edit {
         if self.index.is_some_and(|i| i >= entries.len()) {
             return Err("路由不存在".into());
         }
+        let index = self.index.unwrap_or(entries.len());
         if let Some(rule) = self.rule {
             let mut table = Table::new();
             let row = match self.index {
@@ -304,11 +406,15 @@ impl Edit {
             if self.index.is_none() {
                 entries.push(table);
             }
-        } else {
+        } else if self.ip_access.is_none() {
             entries.remove(self.index.ok_or("缺少路由索引")?);
             if entries.is_empty() {
                 doc.remove("routes");
             }
+            return Ok(doc.to_string());
+        }
+        if let Some(access) = self.ip_access {
+            access.apply(entries, index)?;
         }
         Ok(doc.to_string())
     }
@@ -355,9 +461,14 @@ impl StreamEdit {
             if rule.sni.is_none() {
                 row.remove("sni");
             }
+            // Older clients omit deny. Only an explicit [] removes it.
+            if rule.deny.as_ref().is_some_and(IpList::is_empty) {
+                row.remove("deny");
+            }
             write_fields(row, &rule, |key| match key {
                 "balance" => rule.balance.round_robin(),
                 "allow_clients" => rule.allow_clients.is_empty(),
+                "deny" => rule.deny.as_ref().is_none_or(IpList::is_empty),
                 "connect_secs" => rule.connect_secs == crate::stream::connect_timeout(),
                 "timeout_secs" => rule.timeout_secs == hour(),
                 "max_connections" => rule.max_connections == 0,

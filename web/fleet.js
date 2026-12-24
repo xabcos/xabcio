@@ -311,6 +311,15 @@ const fleet = (() => {
       '暂无变更。提交路由或配置后，发布记录会显示在这里。',
     );
   }
+  // Show changed policy fields without dumping all the defaults for each path.
+  function diffFields(side) {
+    const { policy, ...fields } = side || {};
+    for (const [key, value] of Object.entries(policy || {})) {
+      if (value == null || value === false || (typeof value === 'object' && !Object.keys(value).length)) continue;
+      fields['policy.' + key] = value;
+    }
+    return fields;
+  }
   function details(c) {
     const { id } = c;
     $('changeTitle').textContent = label(c.node) + ' · ' + status(c.status)[0];
@@ -321,13 +330,13 @@ const fleet = (() => {
     diff.replaceChildren();
     const review = c.status === 'review';
     if (review) {
-      diff.append(node('p', '', tr('上游绑定超出可信服务范围，目前仅通过静态检查。请核对域名、路径和地址。Owner 批准后，节点将校验并发布。')));
+      diff.append(node('p', '', tr('此变更涉及受限路径或未登记的上游，目前仅通过静态检查。请核对域名、路径和地址。Owner 批准后，节点将校验并发布。')));
     }
     if (!c.diff.length) diff.append(node('p', '', tr('未检测到字段差异')));
     for (const r of c.diff) {
       const block = node('section'),
-        a = r.before || {},
-        b = r.after || {};
+        a = diffFields(r.before),
+        b = diffFields(r.after);
       if (a.route_order) {
         const order = (side) => side.route_order.map((r) => r.name + ' (' + r.id + ')').join(' → ');
         block.append(
@@ -346,7 +355,8 @@ const fleet = (() => {
       }
       for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
         if (k === 'id' || JSON.stringify(a[k]) === JSON.stringify(b[k])) continue;
-        block.append(node('small', '', k));
+        const key = k.replace(/^policy\./, '');
+        block.append(node('small', '', key === 'allow_clients' ? tr('允许来源') : key === 'deny' ? tr('拒绝来源') : k));
         for (const [v, kind, mark] of [
           [a[k], 'removed', '− '],
           [b[k], 'added', '+ '],
@@ -707,10 +717,11 @@ const fleet = (() => {
     } else {
       const p = { node: selected, revision: args.revision };
       if (args.edit) {
-        const { index, rule } = args.edit;
+        const { index, rule, ip_access } = args.edit;
         if (index != null) p.route_id = state.routes[index].id;
         if (rule) p.rule = rule;
-        else p.delete = true;
+        if (ip_access) p.ip_access = ip_access;
+        if (!rule && !ip_access) p.delete = true;
       } else if (args.stream) p.stream = args.stream;
       else p.source = args.source;
       if (path === 'validate') {
@@ -799,6 +810,7 @@ const fleet = (() => {
     $('editForm').reset();
     $('keyForm').reset();
     $('policyHint').textContent = '';
+    $('confirmText').textContent = $('ipSummary').textContent = '';
     samples = [];
     $('diagnostics').open = false;
     diagnostics([]);

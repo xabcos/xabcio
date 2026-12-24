@@ -11,6 +11,10 @@ The console opens in Chinese by default. Select **EN** in the upper-right corner
   <img alt="XABCIO console showing three local test nodes, their routes and request counts" src="docs/console.png">
 </picture>
 
+## IP access control
+
+Open an HTTP or TCP rule and expand **IP access control**. Owners can specify IPv4 and IPv6 addresses or CIDR blocks. Deny takes precedence. An empty allowlist permits all other sources. HTTP checks the client IP and also blocks denied direct peers, including shared CDN addresses. TCP checks only the direct peer for new connections. HTTP edits apply to one rule by default. To replace both lists across existing rules for the same primary host on this node, opt in and review the affected paths and aliases before publishing. ACME challenge rules are excluded from site-wide edits.
+
 ## TCP forwarding
 
 Use `[[streams]]` for raw TCP and TLS passthrough on dedicated listeners. An optional exact SNI name selects the backend from the initial TLS ClientHello. The backend handles TLS. Owners can add, edit and remove listeners under **Routes → TCP**, through the API or in TOML. Changes apply to new connections. Existing tunnels keep their original rules. Domain-scoped keys cannot read or change TCP rules. See the [loopback example](examples/streams.toml) and [TCP reference in Chinese](docs/streams.md).

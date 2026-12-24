@@ -15,7 +15,7 @@
 | routes.policy | exact、pattern | 精确匹配、对完整路径应用的正则，二者互斥。正则还须满足 path 前缀 |
 | routes.policy | balance | 默认 `round_robin`。`least_active` 优先选择当前规则下在途请求最少的地址 |
 | routes.policy | connect_secs、max_body_kib | 连接超时默认 10 秒。KiB 上限覆盖 max_body_mib |
-| routes.policy | trusted_only、allow_clients、deny | 仅信任 CDN 转发、允许的客户端 CIDR、拒绝的连接源或客户端 CIDR |
+| routes.policy | trusted_only、allow_clients、deny | 仅限受信代理、允许的客户端、拒绝的直连地址或客户端。支持 IP 和 CIDR |
 | routes.policy | allow_ua、deny_ua | 忽略大小写的 UA 正则，允许规则可豁免 UA 拒绝规则 |
 | routes.policy | response_headers | 设置响应头，禁止改写消息长度、分块、升级等传输头 |
 | routes.policy | cors_methods、cors_headers、cors_age | 预检允许方法、请求头和缓存秒数 |
@@ -31,6 +31,19 @@
 站点的请求数和 5xx 来自当前可见的规则，每条只计一次。状态反映上游可达性。仅有本地规则的站点显示「本地响应」。有代理规则时，即使本地健康检查仍能响应，全部上游不可达也会显示「不可达」。
 
 搜索或筛选会展开匹配规则，站点行仍显示该站点的整体数据。选择「部分可用」时，只展示这类站点中部分可用或不可达的规则。清除筛选后恢复原来的展开状态。
+
+## IP 访问控制
+
+在「路由」中打开一条 HTTP 规则，展开「IP 访问控制」。每行填写一个 IPv4、IPv6 地址或网段。单个地址保存为 `/32` 或 `/128`。以下配置允许指定网段和一个 IPv6 地址，并排除其中一个 IPv4 地址。
+
+```toml
+policy.allow_clients = ["192.0.2.0/24", "2001:db8::1"]
+policy.deny = ["192.0.2.8"]
+```
+
+直连地址在 `gateway.trusted_proxies` 内且 `CF-Connecting-IP` 有效时，网关采用该请求头中的客户端地址，其他情况使用直连地址。启用 `trusted_only` 时必须满足上述两个条件。拒绝列表先检查客户端和直连地址，命中任一即返回 403。允许列表只检查客户端，留空时放行其余来源。检查发生在访问缓存、本地响应和转发之前。拒绝共享的 CDN 出口地址会同时影响经过该出口的访客。IPv4 映射地址在匹配前转为 IPv4，请用 IPv4 网段匹配。CIDR 保留原地址族。
+
+默认只更新当前规则，别名沿用该规则。Owner 可勾选「同步到本站其他现有规则」，保存前核对路径、规则名和别名。同步覆盖同一节点上主域名相同的现有规则的两份列表，包括本地响应。为避免影响证书续期，标记为 `policy.acme = true` 的验证规则只允许单独编辑，整站同步会跳过它们。修改主域名时按修改后的值分组，忽略大小写。搜索、筛选和折叠不缩小范围。别名不会扩展到其他站点，新建规则也不会自动继承。同步不会改动其他规则的上游、匹配方式或其他策略。
 
 ## 上游选择与恢复
 

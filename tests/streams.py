@@ -117,6 +117,7 @@ def run(binary):
             text += 'targets=[' + ','.join(f'"127.0.0.1:{p}"' for p in targets) + ']\n'
             return text + ''.join(f'{k}={v!r}\n' for k, v in opts.items())
 
+        source += 'trusted_proxies=["127.0.0.1/32"]\n'
         source += rule("plain", tcp, a, allow_clients=["127.0.0.0/8"])
         source += rule("rr", rr, a, dead, b)
         source += rule("least", least, a, b, balance="least_active").rstrip() + " # hand-written policy\n"
@@ -217,6 +218,37 @@ def run(binary):
                 unbound(extra)
             assert config.read_text() == source and g.call(edge)[0] == 204
             print("TCP · hot add, occupied port, disk conflict, removal, active tunnel & rollback OK", flush=True)
+            # HTTP uses the trusted forwarded client for allow and both IPs for deny.
+            access = dict(allow_clients=["192.0.2.0/24", "2001:db8::1"], deny=["192.0.2.8"])
+            for malformed in (None, {}, dict(access, deny=["::/129"])):
+                assert g.manage("config", revision=rev, edit=dict(index=0, ip_access=malformed))[0] == 400
+            code, live = g.manage("config", revision=rev, edit=dict(index=0, ip_access=access))
+            assert code == 200 and g.call(edge)[0] == 403
+            for addr, expected in [("192.0.2.4", 204), ("::ffff:192.0.2.8", 403),
+                                   ("2001:db8::1", 204), ("2001:db8::2", 403)]:
+                assert g.call(edge, headers={"CF-Connecting-IP": addr})[0] == expected
+            code, back = g.manage("rollback", revision=live["revision"])
+            assert code == 200 and config.read_text() == source
+            rev = back["revision"]
+            # Reject new raw and SNI connections while keeping a live tunnel.
+            blocked = source.replace("allow_clients=['127.0.0.0/8']", "allow_clients=['127.0.0.0/8']\ndeny=['127.0.0.1']")
+            blocked = blocked.replace("sni='echo.local'", "sni='echo.local'\ndeny=['127.0.0.0/8']")
+            with connect(tcp) as held:
+                assert held.recv(1) == b"A"
+                code, live = g.manage("config", revision=rev, source=blocked)
+                assert code == 200
+                with connect(tcp) as fresh:
+                    closed(fresh)
+                with connect(tls) as fresh:
+                    fresh.sendall(hello("echo.local"))
+                    closed(fresh)
+                assert stats()["plain"]["denied"] == stats()["replay"]["denied"] == 1
+                held.sendall(b"existing")
+                assert receive(held, 8) == b"existing"
+                code, back = g.manage("rollback", revision=live["revision"])
+                assert code == 200 and config.read_text() == source
+                rev = back["revision"]
+            print("IP access · trusted client, raw TCP, SNI, deny priority and established tunnels OK", flush=True)
             with connect(tcp) as sock:
                 assert sock.recv(1) == b"A"  # server-first protocol
                 data = os.urandom(384 * 1024)

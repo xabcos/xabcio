@@ -778,17 +778,37 @@ dialog textarea {
   width: 100%;
   font-weight: 400;
 }
-#tcpAdvanced {
+#editForm details {
   border-top: 1px solid var(--line);
   padding-top: 16px;
 }
-#tcpAdvanced summary {
+#editForm summary {
   font-size: 14px;
   font-weight: 550;
   cursor: pointer;
 }
-#tcpAdvanced > :not(summary) {
+#editForm details > :not(summary) {
   margin-top: 16px;
+}
+#ipAccess > small {
+  display: block;
+  margin-top: 6px;
+}
+#syncSiteField {
+  width: fit-content;
+  cursor: pointer;
+}
+#ipSummary {
+  margin-left: 10px;
+  color: var(--sub);
+  font-weight: 400;
+  font-size: 13px;
+}
+#confirmText {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  max-height: 52dvh;
+  overflow: auto;
 }
 #editForm [readonly] {
   background: var(--muted);
@@ -1262,14 +1282,17 @@ dialog textarea {
   flex-wrap: wrap;
   margin-top: 6px;
 }
-#grants label {
+#grants label,
+#syncSiteField {
   display: inline-flex;
   align-items: center;
   flex-direction: row;
   gap: 6px;
   font-weight: 400;
 }
-#grants input {
+#grants input,
+#syncSite {
+  flex-shrink: 0;
   width: 16px;
   height: 16px;
   margin: 0;

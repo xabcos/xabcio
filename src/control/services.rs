@@ -117,18 +117,32 @@ impl Catalog {
     }
 }
 
-// A grant can change after a draft was saved. Check both sides, including
-// aliases and deletions. Only new bindings need an upstream policy check.
+// A more specific rule can intercept a protected path. Named hosts also
+// take precedence over wildcard routes, even with a shorter prefix.
+fn shadows(guard: &Rule, next: &Rule) -> bool {
+    guard.policy.restricts_ip()
+        && guard.domains().any(|host| {
+            if host == "*" {
+                guard.matches_path(&next.path) || next.matches_path(&guard.path)
+            } else {
+                guard.matches_path(&next.path)
+                    && next.domains().any(|h| h.eq_ignore_ascii_case(host))
+            }
+        })
+}
+
+// Recheck the current grant on both sides of an edit, including rollback.
 pub(super) fn bindings<'a>(
     key: &Key,
     before: &Config,
     after: &'a Config,
-) -> ApiResult<Vec<&'a Rule>> {
+) -> ApiResult<(Vec<&'a Rule>, bool)> {
     if before.streams != after.streams || before.gateway != after.gateway {
         return Err(denied());
     }
     let mut previous: HashMap<_, _> = before.routes.iter().map(|r| (r.identifier(), r)).collect();
     let mut bindings = Vec::new();
+    let mut review = false;
     for rule in &after.routes {
         let old = previous.remove(&rule.identifier());
         if old == Some(rule) {
@@ -137,20 +151,25 @@ pub(super) fn bindings<'a>(
         key.check_rule(rule)?;
         if let Some(old) = old {
             key.check_rule(old)?;
-            if old.targets == rule.targets
-                && old.host == rule.host
-                && old.aliases == rule.aliases
-                && old.path == rule.path
-            {
+            if old.policy != rule.policy {
+                return Err(denied());
+            }
+            if old.host == rule.host && old.aliases == rule.aliases && old.path == rule.path {
+                if old.targets != rule.targets {
+                    bindings.push(rule);
+                }
                 continue;
             }
         }
+        review |=
+            rule.policy.restricts_ip() || before.routes.iter().any(|guard| shadows(guard, rule));
         bindings.push(rule);
     }
     for deleted in previous.values() {
         key.check_rule(deleted)?;
+        review |= deleted.policy.restricts_ip();
     }
-    Ok(bindings)
+    Ok((bindings, review))
 }
 
 pub async fn needs_review(
@@ -162,14 +181,13 @@ pub async fn needs_review(
     if key.owner() {
         return Ok(false);
     }
-    let bindings = bindings(key, before, after)?;
+    let (bindings, mut review) = bindings(key, before, after)?;
     if bindings.is_empty() {
-        return Ok(false);
+        return Ok(review);
     }
     match key.upstreams() {
         Upstreams::Smart => {
             let catalog = Catalog::load(node, key).await?;
-            let mut review = false;
             for rule in bindings {
                 for raw in &rule.targets {
                     endpoint(raw).map_err(|e| Answer::error(422, &e))?;
@@ -183,8 +201,36 @@ pub async fn needs_review(
                 .iter()
                 .all(|r| r.targets.iter().all(|t| key.grant.targets.contains(t))) =>
         {
-            Ok(false)
+            Ok(review)
         }
         _ => Err(denied()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_paths_follow_host_priority_and_segment_boundaries() {
+        let mut guard: Rule = serde_json::from_value(serde_json::json!({
+            "name":"internal", "host":"api.example", "aliases":["Admin.example"],
+            "path":"/admin", "policy":{"deny":["192.0.2.1"]}
+        }))
+        .unwrap();
+        let mut candidate = guard.clone();
+        candidate.policy = Default::default();
+        candidate.host = "other.example".into();
+        candidate.aliases.clear();
+        candidate.path = "/admin/users".into();
+        assert!(!shadows(&guard, &candidate));
+        candidate.aliases.push("admin.example".into());
+        assert!(shadows(&guard, &candidate));
+        candidate.path = "/admins".into();
+        assert!(!shadows(&guard, &candidate));
+        candidate.path = "/".into();
+        assert!(!shadows(&guard, &candidate));
+        guard.host = "*".into();
+        assert!(shadows(&guard, &candidate));
     }
 }

@@ -7,7 +7,7 @@ use super::{
     store::{self, CHANGES, PENDING},
 };
 use crate::{
-    config::{Config, Edit, Rule, valid_id},
+    config::{Config, Edit, IpAccess, Rule, valid_id},
     wire::{self, Answer, Call, Command, now},
 };
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,8 @@ pub struct Proposal {
     stream: Option<crate::config::StreamEdit>,
     patch: Option<Value>,
     rule: Option<Rule>,
+    #[serde(default, deserialize_with = "IpAccess::present")]
+    ip_access: Option<IpAccess>,
     #[serde(default)]
     delete: bool,
     // Owner-only complete documents. Scoped agents never get a document or write one.
@@ -68,12 +70,17 @@ fn node_error(key: &Key, error: Answer) -> Answer {
 
 impl Proposal {
     fn render(self, key: &Key, old: &str, config: &Config) -> ApiResult<String> {
+        let access_only = self.ip_access.is_some() && self.patch.is_none() && self.rule.is_none();
         let count = self.source.is_some() as u8
             + self.stream.is_some() as u8
             + self.patch.is_some() as u8
             + self.rule.is_some() as u8
-            + self.delete as u8;
-        if count != 1 {
+            + self.delete as u8
+            + access_only as u8;
+        if self.ip_access.is_some() && !key.owner() {
+            return Err(denied());
+        }
+        if count != 1 || (access_only && self.route_id.is_none()) {
             return Err(bad("请指定一项路由操作"));
         }
         if let Some(edit) = self.stream {
@@ -106,7 +113,7 @@ impl Proposal {
             None
         };
         let existing = index.map(|i| &config.routes[i]);
-        let rule = if self.delete {
+        let rule = if self.delete || access_only {
             if existing.is_none() {
                 return Err(bad("请指定删除的路由"));
             }
@@ -151,7 +158,13 @@ impl Proposal {
             key.check_rule(&next)?;
             Some(next)
         };
-        Edit { index, rule }.apply(old).map_err(|e| bad(&e))
+        Edit {
+            index,
+            rule,
+            ip_access: self.ip_access,
+        }
+        .apply(old)
+        .map_err(|e| bad(&e))
     }
 }
 impl Release {
@@ -428,13 +441,13 @@ impl Hub {
         }
         if !key.owner() {
             if r.status == "review" {
-                return Err(Answer::error(403, "新上游需要 Owner 审核并发布"));
+                return Err(Answer::error(403, "此变更需要 Owner 审核并发布"));
             }
             if needs_review(key, &n.id, &parse(&r.before)?, &parse(&r.after)?).await? {
                 let reason = if rollback {
-                    "原上游不在当前可信清单中，请由 Owner 执行回滚"
+                    "当前授权不足，请由 Owner 执行回滚"
                 } else {
-                    "上游不在当前可信清单中，请重新预览并由 Owner 审核"
+                    "请重新预览并由 Owner 审核"
                 };
                 return Err(Answer::error(409, reason));
             }

@@ -1,9 +1,9 @@
 //! TCP forwarding. The only protocol-aware step is optional ClientHello pre-reading.
 use crate::{
     config::{self, Gateway},
+    policy::IpList,
     upstream::{Balance, Lease, Pool, Resolver, Target},
 };
-use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -37,7 +37,9 @@ pub struct Rule {
     pub balance: Balance,
     pub sni: Option<String>,
     #[serde(default)]
-    pub allow_clients: Vec<IpNet>,
+    pub allow_clients: IpList,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny: Option<IpList>,
     #[serde(default = "connect_timeout")]
     pub connect_secs: u64,
     #[serde(default = "config::hour")]
@@ -253,7 +255,8 @@ impl Listener {
         let stats = &route.stats;
         let r = &route.rule;
         stats.connections.fetch_add(1, Relaxed);
-        if (!r.allow_clients.is_empty() && !r.allow_clients.iter().any(|net| net.contains(&ip)))
+        if r.deny.as_ref().is_some_and(|deny| deny.contains(ip))
+            || !r.allow_clients.allows(ip)
             || stats
                 .active
                 .try_update(Relaxed, Relaxed, |n| {

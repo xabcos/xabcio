@@ -8,7 +8,8 @@ admin = "127.0.0.1:9080"
 name = "PostgreSQL"
 listen = "127.0.0.1:15432"
 targets = ["127.0.0.1:5432"]
-allow_clients = ["127.0.0.1/32"]
+allow_clients = ["127.0.0.1"]
+# deny = ["192.0.2.8", "2001:db8::/48"]  # Direct peers only. Deny overrides allow.
 max_connections = 100
 
 # Both TLS servers share a port. Each backend completes its own TLS handshake.
