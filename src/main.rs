@@ -143,11 +143,12 @@ fn run() -> Result<(), String> {
         .map(|s| node::Agent::new(s, control.clone()))
         .transpose()
         .map_err(|e| e.to_string())?;
-    if upgrade {
+    let initial = if upgrade {
         node::check_upgrade_dir()?;
+        None
     } else {
-        snap.streams.check_bindings()?;
-    }
+        Some(snap.streams.reserve(None)?)
+    };
     let conf = ServerConf {
         upgrade_sock: node::SOCKET.into(),
         threads: g.workers(),
@@ -167,9 +168,6 @@ fn run() -> Result<(), String> {
     );
     server.bootstrap();
     g.access_log.prepare();
-    if let Some(link) = link {
-        server.add_service(link);
-    }
     let proxy = proxy::Proxy {
         admin: console.clone(),
     };
@@ -183,16 +181,20 @@ fn run() -> Result<(), String> {
         eprintln!("https://{addr} · {} certificates", g.tls.len());
         edge.add_tls_with_settings(&addr.to_string(), None, settings);
     }
-    if let Some(streams) = snap.streams.service(control.live.clone()) {
-        server.add_service(streams);
-    }
     let probes = upstream::Probes(control.live.clone(), control.refresh.clone());
     let mut admin = Service::new("Control".into(), console);
     admin.add_tcp(&g.admin.to_string());
     admin.threads = Some(1);
     drop(snap);
-    server.add_service(edge);
-    server.add_service(admin);
+    let edge = server.add_service(stream::Edge {
+        http: edge,
+        control,
+        initial,
+    });
+    server.add_service(admin).add_dependency(&edge);
+    if let Some(link) = link {
+        server.add_service(link).add_dependency(&edge);
+    }
     server.add_service(background_service("TCP health", probes));
     server.run_forever();
 }

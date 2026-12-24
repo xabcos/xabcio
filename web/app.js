@@ -54,6 +54,7 @@ let state,
   index,
   editingRevision,
   timer,
+  tcpView = false,
   dirty = false,
   refreshing = false,
   refreshPending = false,
@@ -295,6 +296,7 @@ function drawSite(site, query, filter, reset) {
 function drawTable(event) {
   if (!state) return;
   const query = $('search').value.trim().toLowerCase(), filter = $('filter').value;
+  if (tcpView) return state.updateStreams?.(query, filter);
   let visible = 0, matches = 0;
   for (const site of state.sites.values()) {
     const hits = drawSite(site, query, filter, !!event);
@@ -340,36 +342,70 @@ function uptime(t = 0) {
     (t >= 60 ? (Math.floor(t / 60) % 60) + minute : t + second)
   );
 }
+function selectProtocol(tcp) {
+  if (!state || !fleet.owner || tcpView === tcp) return;
+  tcpView = tcp;
+  $('search').value = $('filter').value = '';
+  state.rebuildSites = true;
+  metrics();
+}
+$('httpTab').onclick = () => selectProtocol(false);
+$('tcpTab').onclick = () => selectProtocol(true);
+
+function describeProtocol() {
+  $('protocols').hidden = !fleet.owner;
+  $('httpTab').setAttribute('aria-pressed', !tcpView);
+  $('tcpTab').setAttribute('aria-pressed', tcpView);
+  $('httpTotal').textContent = fmt(state.routes.length);
+  $('tcpTotal').textContent = fmt(state.streams.length);
+  $('httpTable').hidden = $('httpMetrics').hidden = tcpView;
+  $('tcp').hidden = $('tcpMetrics').hidden = !tcpView;
+  $('listTitle').textContent = tcpView ? tr('TCP 转发') : tr('站点路由');
+  $('newLabel').textContent = tcpView ? tr('新建转发') : tr('新建路由');
+  $('search').placeholder = tcpView ? tr('搜索名称、端口或 SNI') : tr('搜索站点或规则');
+  $('search').setAttribute('aria-label', tcpView ? tr('搜索名称、端口或 SNI') : tr('搜索域名、别名、路径、规则名称或上游地址'));
+  $('filter').querySelector('[value=local]').hidden = tcpView;
+  $('listeners').textContent = tcpView
+    ? tr('{0} 个监听地址', new Set(state.streams.map((r) => r.listen)).size)
+    : state.gateway ? [state.gateway.listen, state.gateway.https].filter(Boolean).join('  /  ') : state.node;
+  $('workers').textContent = tr('{0} 个工作线程', state.workers);
+}
 function metrics(reset) {
-  const total = (field) => state.routes.reduce((a, r) => a + r[field], 0);
-  const requests = total('requests');
+  const requests = state.routes.reduce((sum, r) => sum + r.requests, 0);
   if (reset !== undefined) sample(requests, reset);
-  // Keep the traffic history and revision checks live while editing TOML.
   if ($('routes').hidden) return;
   if (state.rebuildSites) {
-    state.sites = groupSites(state.routes, state.sites);
-    state.updateStreams = fleet.streams(state.streams);
+    describeProtocol();
+    if (tcpView) {
+      state.updateStreams = fleet.streams(state.streams);
+      $('diagnostics').hidden = true;
+    } else {
+      state.sites = groupSites(state.routes, state.sites);
+    }
     state.rebuildSites = false;
-    $('listeners').textContent = state.gateway
-      ? [state.gateway.listen, state.gateway.https].filter(Boolean).join('  /  ')
-      : state.node;
-    $('workers').textContent = tr('{0} 个工作线程', state.workers);
   }
-  const upstream = new Map(state.routes.flatMap((r) => r.targets.map((t) => [t.addr, t.health])));
+  const rules = tcpView ? state.streams : state.routes;
+  const total = (field) => fmt(rules.reduce((a, r) => a + r[field], 0));
+  const upstream = new Map(rules.flatMap((r) => r.targets.map((t) => [t.addr, t.health])));
   const up = [...upstream.values()].filter((s) => s === 'up').length;
-  $('health').replaceChildren(String(up), node('small', '', ' / ' + upstream.size));
-  $('requests').textContent = fmt(requests);
-  $('inflight').textContent = fmt(total('active'));
-  $('errors').textContent = fmt(total('failures'));
-  state.updateStreams?.();
-  fleet.diagnostics(state.routes);
+  $(tcpView ? 'tcpHealth' : 'health').replaceChildren(String(up), node('small', '', ' / ' + upstream.size));
+  if (tcpView) {
+    $('tcpConnections').textContent = total('connections');
+    $('tcpActive').textContent = total('active');
+    $('tcpFailures').textContent = total('failures');
+  } else {
+    $('requests').textContent = fmt(requests);
+    $('inflight').textContent = total('active');
+    $('errors').textContent = total('failures');
+    fleet.diagnostics(state.routes);
+    chart();
+  }
   $('uptime').textContent = tr('已运行 {0}', uptime(state.uptime));
-  chart();
   drawTable();
 }
 function sync(data) {
   const changed = data.revision !== state?.revision;
-  state = { ...data, sites: state?.sites, rebuildSites: true };
+  state = { ...data, streams: data.streams || [], sites: state?.sites, rebuildSites: true };
   state.names = new Set(data.routes.map((r) => r.name.trim()));
   dirty = false;
   main.hidden = false;
@@ -469,36 +505,52 @@ function ask(title, text, ok, ...args) {
   box.showModal();
   return new Promise((resolve) => (box.onclose = () => resolve(box.returnValue === 'ok')));
 }
+const editor = $('editForm');
+const fields = editor.elements;
+function showSni() {
+  const hidden = !tcpView || fields.mode.value !== 'sni';
+  $('sniField').hidden = fields.sni.disabled = hidden;
+}
+fields.mode.onchange = showSni;
+$('tcpAdvanced').addEventListener('invalid', () => { $('tcpAdvanced').open = true; }, true);
+
 function openRoute(i, host = '') {
   if (dirty) {
     location.hash = 'config';
     return note(tr('请先保存或放弃 TOML 草稿'));
   }
-  if (!state) return;
+  if (!state || (tcpView && !fleet.owner)) return;
   index = i;
   editingRevision = state.revision;
-  const r = state.routes[i],
-    rule = r?.rule || {
-      name: '',
-      host,
-      path: host ? '' : '/',
-      targets: [],
-      cors: [],
-      timeout_secs: 3600,
-      max_body_mib: 200,
-    };
-  const local = r && !rule.targets.length;
-  $('editTitle').textContent = r ? tr('编辑规则') : host ? tr('新增规则') : tr('新建路由');
-  const form = $('editForm');
-  for (const el of form.querySelectorAll('[name]')) {
+  const r = (tcpView ? state.streams : state.routes)[i];
+  const rule = r?.rule || (tcpView
+    ? { listen: '127.0.0.1:', targets: [], connect_secs: 10, timeout_secs: 3600, max_connections: 0 }
+    : { host, path: host ? '' : '/', targets: [], timeout_secs: 3600, max_body_mib: 200 });
+  const local = !tcpView && r && !rule.targets.length;
+  const readOnly = fleet.readOnly || (fleet.active && !fleet.owner && local);
+  $('editTitle').textContent = tcpView ? (r ? tr('编辑转发') : tr('新建转发'))
+    : r ? tr('编辑规则') : host ? tr('新增规则') : tr('新建路由');
+  for (const group of editor.querySelectorAll('[data-http], [data-tcp]')) {
+    group.hidden = group.hasAttribute('data-http') === tcpView;
+  }
+  for (const el of editor.querySelectorAll('[name]')) {
+    el.disabled = readOnly || !!el.closest('[data-http][hidden], [data-tcp][hidden]');
     const value = rule[el.name] ?? '';
     el.value = Array.isArray(value) ? value.join(el.name === 'aliases' ? ' ' : '\n') : value;
   }
-  $('targetField').hidden = $('limitField').hidden = !!local;
-  form.elements.namedItem('targets').required = !local;
+  fields.namedItem('name').required = tcpView;
+  fields.mode.value = rule.sni ? 'sni' : 'tcp';
+  fields.idle.value = rule.timeout_secs;
+  fields.balance.value = rule.balance || 'round_robin';
+  $('tcpAdvanced').open = false;
+  showSni();
+  $('targetField').hidden = !!local;
+  $('limitField').hidden = tcpView || !!local;
+  fields.targets.required = !local;
   const policy = rule.policy;
   $('pathLabel').textContent = policy?.exact ? tr('精确路径') : tr('路径前缀');
-  $('advanced').hidden = !policy;
+  $('advanced').hidden = tcpView ? !r : !policy;
+  $('policyHint').hidden = !policy;
   if (policy) {
     const labels = [
       policy.pattern,
@@ -513,14 +565,12 @@ function openRoute(i, host = '') {
     $('policyHint').textContent =
       (labels.length ? labels.join(' · ') + (i18n.isEnglish() ? '. ' : '。') : '') + tr('保存时保留高级策略，可在 TOML 中编辑。');
   }
-  const readOnly = fleet.readOnly || (fleet.active && !fleet.owner && local);
   $('remove').hidden = !r || readOnly;
   $('save').hidden = readOnly;
   $('save').textContent = fleet.editor ? tr('提交草稿') : fleet.upstreamPolicy === 'smart' ? tr('提交变更') : tr('保存并生效');
   $('jump').hidden = fleet.active && !fleet.owner;
-  for (const item of form.querySelectorAll('[name]')) item.disabled = readOnly;
   for (const field of ['host', 'aliases', 'path', 'targets']) {
-    form.elements.namedItem(field).readOnly = fleet.upstreamPolicy === 'existing';
+    fields.namedItem(field).readOnly = fleet.upstreamPolicy === 'existing';
   }
   $('editError').textContent = '';
   $('nodeDetail').replaceChildren(
@@ -531,9 +581,11 @@ function openRoute(i, host = '') {
     }),
   );
   $('drawer').showModal();
-  fleet.services(!local && !readOnly);
-  nameHint();
-  if (!readOnly) form.elements.namedItem(r ? 'name' : host ? 'path' : 'host').focus();
+  fleet.services(!tcpView && !local && !readOnly);
+  if (tcpView) fields.namedItem('name').placeholder = tr('例如，内部服务');
+  else nameHint();
+  if (!readOnly) fields.namedItem(tcpView || r ? 'name' : host ? 'path' : 'host').focus();
+  editor.querySelector('.fields').scrollTop = 0;
 }
 function automaticName(host, path) {
   const base = host.toLowerCase() + (path === '/' ? '' : path);
@@ -583,21 +635,44 @@ async function update(path, body = {}, inDrawer = false) {
     action.disabled = !inDrawer && !dirty;
   }
 }
-$('editForm').onsubmit = (e) => {
+const lines = (s) => s.split('\n').map((x) => x.trim()).filter(Boolean);
+editor.onsubmit = async (e) => {
   e.preventDefault();
+  $('editError').textContent = '';
   const rule = Object.fromEntries(new FormData(e.target));
+  rule.targets = lines(rule.targets);
+  if (tcpView) {
+    const previous = state.streams[index]?.name;
+    const listen = rule.listen.trim();
+    const clients = lines(rule.allow_clients);
+    const bind = /^(\d{1,3}(?:\.\d{1,3}){3}|\[[\da-f:.]+(?:%\d+)?\]):(\d{1,5})$/i.exec(listen);
+    if (!bind || Number(bind[2]) < 1 || Number(bind[2]) > 65535) {
+      $('editError').textContent = tr('请填写本机 IP 和端口，例如 127.0.0.1:9000 或 [::1]:9000。');
+      return fields.listen.focus();
+    }
+    if (!clients.length && /^(0\.0\.0\.0|\[[0:.]+(?:%\d+)?\])$/.test(bind[1]) &&
+        !(await ask('确认监听范围', '「{0}」将监听所有网络接口，且未限制客户端来源。', '确认发布', listen))) return;
+    const stream = { name: previous, rule: {
+      name: rule.name.trim(), listen, targets: rule.targets, balance: rule.balance,
+      sni: rule.sni?.trim(), allow_clients: clients, connect_secs: Number(rule.connect_secs),
+      timeout_secs: Number(rule.idle), max_connections: Number(rule.max_connections),
+    } };
+    return update('config', { stream }, true);
+  }
   rule.aliases = rule.aliases.trim().split(/\s+/).filter(Boolean);
   for (const k of ['name', 'host', 'path']) rule[k] = rule[k].trim();
   if (!rule.name) rule.name = automaticName(rule.host, rule.path);
-  for (const k of ['targets', 'cors'])
-    rule[k] = rule[k]
-      .split('\n')
-      .map((x) => x.trim())
-      .filter(Boolean);
+  rule.cors = lines(rule.cors);
   for (const k of ['timeout_secs', 'max_body_mib']) rule[k] = Number(rule[k]);
   update('config', { edit: { index, rule } }, true);
 };
 $('remove').onclick = async () => {
+  if (tcpView) {
+    const name = state.streams[index].name;
+    if (await ask('删除转发', '确定删除「{0}」？已建立的连接将继续转发。', '删除', name))
+      update('config', { stream: { name, delete: true } }, true);
+    return;
+  }
   if (
     await ask(
       '删除路由',
@@ -610,7 +685,7 @@ $('remove').onclick = async () => {
 };
 $('jump').onclick = () => {
   $('drawer').close();
-  jumpTo('routes', index);
+  jumpTo(tcpView ? 'streams' : 'routes', index);
 };
 function jumpTo(section, at) {
   location.hash = 'config';

@@ -119,7 +119,7 @@ def run(binary):
 
         source += rule("plain", tcp, a, allow_clients=["127.0.0.0/8"])
         source += rule("rr", rr, a, dead, b)
-        source += rule("least", least, a, b, balance="least_active")
+        source += rule("least", least, a, b, balance="least_active").rstrip() + " # hand-written policy\n"
         source += rule("idle", idle, a, timeout_secs=1)
         source += rule("blocked", deny, b, allow_clients=["192.0.2.0/24"])
         source += rule("limited", limit, b, max_connections=1)
@@ -148,6 +148,18 @@ def run(binary):
             state = g.manage()[1]
             assert len(state["streams"]) == 11 and "rule" not in stats()["plain"]
             rev = state["revision"]
+            assert g.manage("me")[1] == {"mode": "standalone", "role": "owner"}
+            # Preview a rename and reset to the default balance without dropping
+            # the operator's comment, touching other rules or writing the file.
+            edit = dict(name="least", rule=dict(name="renamed", listen=f"127.0.0.1:{least}",
+                        targets=[f"127.0.0.1:{b}"]))
+            code, preview = g.manage("validate", revision=rev, stream=edit)
+            assert code == 200 and "round_robin" in preview["source"]
+            assert "# hand-written policy" in preview["source"] and "renamed" in preview["source"]
+            assert "max_connections=1" in preview["source"] and "connect_secs" not in preview["source"]
+            if sys.platform == "linux":
+                wider = source.replace(f'listen="127.0.0.1:{tcp}"', f'listen="0.0.0.0:{tcp}"')
+                assert g.manage("validate", revision=rev, source=wider)[0] == 422
             for bad in (
                 rule("other", tcp, a),
                 rule("conflict", edge, b),
@@ -155,7 +167,6 @@ def run(binary):
                 rule("mix", tls, a),
                 rule("duplicate", tls, a, sni="public.LOCAL"),
                 rule("bad", tls, b, sni="*.local"),
-                rule("new", extra, a),
                 rule("new", tls, g.admin, sni="bad.local"),
                 rule("new", tls, tcp, sni="loop.local"),
                 rule("new", tls, a, sni="bad.local", timeout_secs=0),
@@ -165,6 +176,47 @@ def run(binary):
             ):
                 assert g.manage("config", revision=rev, source=source+bad)[0] == 422, bad
             assert config.read_text() == source and g.manage()[1]["revision"] == rev
+            def unbound(port):
+                with socket.socket() as probe:
+                    probe.settimeout(1)
+                    assert probe.connect_ex(("127.0.0.1", port)) != 0, port
+
+            # Previews and rejected batches never open a new port.
+            add = source + rule("hot", extra, a)
+            assert g.manage("validate", revision=rev, source=add)[0] == 200
+            unbound(extra)
+            with socket.socket() as busy:
+                busy.bind(("127.0.0.1", extra))
+                busy.listen()
+                for op in ("validate", "config"):
+                    assert g.manage(op, revision=rev, source=add)[0] == 422
+                spare = g.port()
+                assert g.manage("config", revision=rev, source=add + rule("more", spare, b))[0] == 422
+                unbound(spare)
+            config.write_text(source + "# concurrent edit\n")
+            assert g.manage("config", revision=rev, source=add)[0] == 409
+            unbound(extra)
+            config.write_text(source)
+            assert g.manage()[1]["revision"] == rev
+            code, live = g.manage("config", revision=rev, source=add)
+            assert code == 200 and live["pid"] == state["pid"]
+            with connect(extra) as held:
+                assert held.recv(1) == b"A"
+                code, removed = g.manage("rollback", revision=live["revision"])
+                assert code == 200
+                unbound(extra)
+                held.sendall(b"active")
+                assert receive(held, 6) == b"active"
+                code, again = g.manage("rollback", revision=removed["revision"])
+                assert code == 200
+                with connect(extra) as fresh:
+                    assert fresh.recv(1) == b"A"
+                code, back = g.manage("rollback", revision=again["revision"])
+                assert code == 200
+                rev = back["revision"]
+                unbound(extra)
+            assert config.read_text() == source and g.call(edge)[0] == 204
+            print("TCP · hot add, occupied port, disk conflict, removal, active tunnel & rollback OK", flush=True)
             with connect(tcp) as sock:
                 assert sock.recv(1) == b"A"  # server-first protocol
                 data = os.urandom(384 * 1024)

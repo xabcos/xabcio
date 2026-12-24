@@ -1,5 +1,4 @@
 //! One idle deadline for the whole tunnel. Traffic in either direction keeps it alive.
-use pingora::protocols::Stream;
 use std::{
     io,
     pin::Pin,
@@ -60,7 +59,7 @@ impl AsyncWrite for Activity<'_> {
     }
 }
 
-pub async fn copy(client: &mut Stream, socket: TcpStream, idle: Duration) -> io::Result<()> {
+pub async fn copy(client: &mut TcpStream, socket: TcpStream, idle: Duration) -> io::Result<()> {
     let last = AtomicU64::new(0);
     let start = Instant::now();
     let mut upstream = Activity {

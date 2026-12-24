@@ -13,10 +13,10 @@ use std::{
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 
 pub type Reply = Response<Vec<u8>>;
 fn reply(code: u16, kind: &str, data: impl Into<Vec<u8>>) -> Reply {
@@ -112,6 +112,7 @@ pub struct Change {
     pub revision: String,
     pub source: Option<String>,
     pub edit: Option<Edit>,
+    pub stream: Option<crate::config::StreamEdit>,
 }
 
 #[derive(Clone, Copy)]
@@ -128,7 +129,7 @@ pub struct Control {
     pub refresh: Arc<Notify>,
     boot: u128,
     started: Instant,
-    writer: Mutex<()>,
+    pub(crate) writer: Mutex<Option<crate::stream::Bindings>>,
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -185,7 +186,7 @@ impl Control {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos(),
-            writer: Mutex::new(()),
+            writer: Mutex::new(None),
         })
     }
     fn revision(&self, s: &Snapshot) -> String {
@@ -291,7 +292,7 @@ impl Control {
         data
     }
     pub fn change(&self, op: &str, change: Change, report: Report<'_>) -> Answer {
-        let Ok(_guard) = self.writer.try_lock() else {
+        let Ok(mut writer) = self.writer.try_lock() else {
             return Answer::error(409, "正在发布另一项更改，请稍后重试");
         };
         // The deployment helper holds an exclusive flock across both generations.
@@ -311,9 +312,10 @@ impl Control {
                 .previous
                 .clone()
                 .ok_or_else(|| "没有可回退的版本".into()),
-            _ => match (change.source, change.edit) {
-                (Some(src), None) => Ok(src.into()),
-                (None, Some(edit)) => edit.apply(&old.source).map(Arc::from),
+            _ => match (change.source, change.edit, change.stream) {
+                (Some(src), None, None) => Ok(src.into()),
+                (None, Some(edit), None) => edit.apply(&old.source).map(Arc::from),
+                (None, None, Some(edit)) => edit.apply(&old.source).map(Arc::from),
                 _ => Err("请提交一份完整的 TOML 或一项路由变更".into()),
             },
         };
@@ -325,11 +327,22 @@ impl Control {
             Ok(s) => s,
             Err(e) => return Answer::error(422, &e),
         };
+        let reserved = match next.streams.reserve(Some(&old.streams)) {
+            Ok(sockets) => sockets,
+            Err(e) => return Answer::error(422, &e),
+        };
         if op == "validate" {
             return Answer::ok(
                 json!({"count":next.routes.len(),"stream_count":next.streams.rules.len(),"source":next.source.as_ref()}),
             );
         }
+        let Some(bindings) = writer.as_mut() else {
+            return Answer::error(409, "节点尚未就绪");
+        };
+        let sockets = match reserved.listen(bindings) {
+            Ok(sockets) => sockets,
+            Err(e) => return Answer::error(422, &e),
+        };
         next.gateway.access_log.prepare();
         if op != "reload"
             && let Err(e) = persist(&self.path, &next.source, &old.source)
@@ -346,6 +359,7 @@ impl Control {
             next.routes.len()
         );
         self.live.store(Arc::new(next));
+        bindings.install(&self.live, sockets);
         self.refresh.notify_one();
         Answer::ok(self.snapshot(report))
     }

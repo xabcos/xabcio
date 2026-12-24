@@ -67,9 +67,19 @@
               <span id="listeners"></span><span id="workers"></span><span id="uptime"></span>
             </div>
           </div>
-          <button id="new" class="primary"><i data-icon="plus"></i>新建路由</button>
+          <button id="new" class="primary"><i data-icon="plus"></i><span id="newLabel">新建路由</span></button>
         </div>
-        <div class="metrics">
+        <div class="protocols" id="protocols" role="group" aria-label="路由协议" hidden>
+          <button id="httpTab" aria-pressed="true" aria-controls="httpTable">HTTP <span id="httpTotal"></span></button>
+          <button id="tcpTab" aria-pressed="false" aria-controls="tcp">TCP <span id="tcpTotal"></span></button>
+        </div>
+        <div class="metrics" id="tcpMetrics" hidden>
+          <div><span>累计连接</span><strong id="tcpConnections"></strong></div>
+          <div><span>当前连接</span><strong id="tcpActive"></strong></div>
+          <div><span>上游可达</span><strong id="tcpHealth"></strong></div>
+          <div><span>转发失败</span><strong id="tcpFailures"></strong></div>
+        </div>
+        <div class="metrics" id="httpMetrics">
           <div><span>累计请求</span><strong id="requests"></strong></div>
           <div><span>处理中</span><strong id="inflight"></strong></div>
           <div><span>上游可达</span><strong id="health"></strong></div>
@@ -117,7 +127,7 @@
           <p class="subtitle">流式连接包含当前的 SSE 和 101 升级连接。响应按路由累计。无状态码的请求需结合日志排查。</p>
         </details>
         <div class="toolbar">
-          <h2>站点路由 <span class="count" id="count"></span></h2>
+          <h2><span id="listTitle">站点路由</span> <span class="count" id="count"></span></h2>
           <div class="tools">
             <label class="search"
               ><i data-icon="search"></i
@@ -141,7 +151,7 @@
             </button>
           </div>
         </div>
-        <section class="table" aria-label="站点路由">
+        <section class="table" id="httpTable" aria-label="站点路由">
           <div class="row th">
             <span>站点与规则</span><span>路径匹配</span><span>上游 / 响应</span><span class="num">请求数</span
             ><span>状态</span>
@@ -149,11 +159,9 @@
           <div id="rows"></div>
           <div id="empty" hidden></div>
         </section>
-        <section id="tcp" hidden>
-          <div class="toolbar">
-            <h2>TCP 转发 <span class="count" id="tcpCount"></span></h2>
-          </div>
+        <section id="tcp" aria-label="TCP 转发" hidden>
           <div id="tcpRows"></div>
+          <div class="quiet" id="tcpEmpty" hidden>没有匹配的转发规则</div>
         </section>
       </section>
       <section id="config" hidden>
@@ -161,7 +169,7 @@
           <div>
             <h1>配置文件</h1>
             <div class="meta">
-              <span id="draftState">已同步</span><span>规则可热更新，监听地址变更需重启</span>
+              <span id="draftState">已同步</span><span>HTTP 路由和 TCP 转发可热更新</span>
             </div>
           </div>
           <div class="tools">
@@ -213,14 +221,24 @@
           <button type="button" class="icon" id="close" aria-label="关闭"><i data-icon="close"></i></button>
         </div>
         <div class="fields">
-          <div class="pair">
+          <div class="pair" data-http>
             <label
               >匹配域名<input name="host" required placeholder="api.example.com" autocomplete="off"
             /></label>
             <label><span id="pathLabel">路径前缀</span><input name="path" required placeholder="/api" autocomplete="off" /></label>
           </div>
           <label>规则名称<input name="name" autocomplete="off" maxlength="128" placeholder="留空自动生成" /></label>
-          <label
+          <div class="pair" data-tcp hidden>
+            <label>监听地址<input name="listen" placeholder="127.0.0.1:9000" required spellcheck="false" /></label>
+            <label>转发模式<select name="mode">
+              <option value="tcp">TCP</option>
+              <option value="sni">TLS 透传</option>
+            </select></label>
+          </div>
+          <label id="sniField" hidden>SNI<input name="sni" placeholder="api.example.com" required spellcheck="false" />
+            <small>仅匹配完整域名，证书由上游提供。</small>
+          </label>
+          <label data-http
             >域名别名<input name="aliases" autocomplete="off" placeholder="可选，多个域名用空格分隔"
           /></label>
           <label id="serviceField" hidden>可信服务<select id="serviceSelect"></select></label>
@@ -232,9 +250,27 @@
               required
               spellcheck="false"
             ></textarea>
-            <small>每行一个主机与端口，可加 https://。默认轮询，自动跳过不可达节点。</small></label
-          >
-          <div class="pair" id="limitField">
+            <small data-http>每行一个主机与端口，可加 https://。默认轮询，自动跳过不可达节点。</small>
+            <small data-tcp hidden>每行一个主机与端口，不加协议前缀。</small>
+          </label>
+          <label data-tcp hidden>负载均衡<select name="balance">
+            <option value="round_robin">轮询</option>
+            <option value="least_active">最少连接</option>
+          </select></label>
+          <details data-tcp id="tcpAdvanced" hidden>
+            <summary>高级配置</summary>
+            <label>允许来源（CIDR）<textarea name="allow_clients" rows="2" placeholder="10.0.0.0/24" spellcheck="false"></textarea>
+              <small>每行一个网段，留空允许所有来源。</small>
+            </label>
+            <div class="pair">
+              <label>建连超时（秒）<input name="connect_secs" type="number" required min="1" max="300" /></label>
+              <label>空闲超时（秒）<input name="idle" type="number" required min="1" max="86400" /></label>
+            </div>
+            <label>并发连接上限<input name="max_connections" type="number" required min="0" max="9007199254740991" />
+              <small>每条规则单独计数，0 表示不限。</small>
+            </label>
+          </details>
+          <div class="pair" id="limitField" data-http>
             <label
               >读写超时（秒）<input name="timeout_secs" type="number" min="1" max="86400" required
             /></label>
@@ -242,7 +278,7 @@
               >请求体上限（MiB）<input name="max_body_mib" type="number" min="1" max="65536" required
             /></label>
           </div>
-          <label
+          <label data-http
             >跨域来源<textarea
               name="cors"
               rows="2"

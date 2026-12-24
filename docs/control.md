@@ -61,7 +61,7 @@ cp -n deploy/node.example.toml node.toml
 | Operator | 另可发布和回滚自己授权范围内的变更 |
 | Owner | 审核各身份的草稿、查看审计、管理密钥、编辑完整配置 |
 
-TCP 规则仅 Owner 可见。已有监听地址上的改动使用完整 TOML 预览、发布与回滚。域名授权范围仅覆盖 HTTP。节点校验完整配置时，受限密钥收到的拒绝消息会隐去节点内部详情。增加 `[[streams]]` 或 `least_active` 前，先将 Control、管理入口和目标 Node 升到 0.4.0。旧节点可保留原配置，分批升级。详见 [TCP 转发](streams.md)。
+TCP 规则仅 Owner 可见。Owner 可从「路由 → TCP」使用表单，也可通过 `stream` 或完整 TOML 预览、发布与回滚。域名授权范围仅覆盖 HTTP。节点校验完整配置时，受限密钥收到的拒绝消息会隐去节点内部详情。TCP 转发和 `least_active` 需要 0.4.0 或更高版本。在线增删监听端口和结构化表单要求 Control、管理入口与目标 Node 全部升级到 0.5.0 或更高版本。升级过程中可保持原配置，旧节点会拒绝不支持的变更。详见 [TCP 转发](streams.md)。
 
 ### 上游授权
 

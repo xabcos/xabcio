@@ -334,6 +334,39 @@ h2 {
   padding: 0 17px;
   box-shadow: 0 3px 6px #e5523514;
 }
+.protocols {
+  display: flex;
+  gap: 26px;
+  margin: -7px 0 20px;
+  border-bottom: 1px solid var(--line);
+}
+.protocols button {
+  color: var(--sub);
+  padding: 0 2px;
+  height: 42px;
+  border: 0;
+  border-radius: 0;
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+}
+.protocols span {
+  padding: 1px 6px;
+  border-radius: 6px;
+  font: 12px/18px var(--mono);
+  background: var(--muted);
+}
+.protocols button[aria-pressed=true] {
+  color: var(--accent);
+  border-color: currentColor;
+}
+.protocols button[aria-pressed=true] span {
+  background: var(--tint);
+}
+@media (min-width: 761px) {
+  #tcpMetrics {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
 .metrics,
 .table,
 .editor {
@@ -739,6 +772,23 @@ dialog textarea {
   margin-top: 7px;
   width: 100%;
   font-size: 14px;
+}
+#editForm select {
+  margin-top: 7px;
+  width: 100%;
+  font-weight: 400;
+}
+#tcpAdvanced {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+#tcpAdvanced summary {
+  font-size: 14px;
+  font-weight: 550;
+  cursor: pointer;
+}
+#tcpAdvanced > :not(summary) {
+  margin-top: 16px;
 }
 #editForm [readonly] {
   background: var(--muted);

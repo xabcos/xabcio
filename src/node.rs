@@ -108,6 +108,7 @@ impl Agent {
                     revision,
                     source,
                     edit: None,
+                    stream: None,
                 },
                 Report::Updated,
             )

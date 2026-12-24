@@ -1,14 +1,9 @@
 //! TCP forwarding. The only protocol-aware step is optional ClientHello pre-reading.
 use crate::{
     config::{self, Gateway},
-    router::Live,
     upstream::{Balance, Lease, Pool, Resolver, Target},
 };
-use async_trait::async_trait;
 use ipnet::IpNet;
-use pingora::{
-    apps::ServerApp, protocols::Stream, server::ShutdownWatch, services::listening::Service,
-};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -22,12 +17,15 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpSocket, TcpStream},
+    net::TcpStream,
     sync::Semaphore,
     time::{Instant, timeout, timeout_at},
 };
 
+mod listen;
 mod relay;
+
+pub use listen::{Bindings, Edge};
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -35,7 +33,7 @@ pub struct Rule {
     pub name: String,
     pub listen: SocketAddr,
     pub targets: Vec<String>,
-    #[serde(default, skip_serializing_if = "Balance::round_robin")]
+    #[serde(default)]
     pub balance: Balance,
     pub sni: Option<String>,
     #[serde(default)]
@@ -48,7 +46,7 @@ pub struct Rule {
     pub max_connections: u64,
 }
 
-fn connect_timeout() -> u64 {
+pub(crate) fn connect_timeout() -> u64 {
     10
 }
 
@@ -198,14 +196,6 @@ impl Streams {
             }
             routes.push(route);
         }
-        if let Some(old) = old
-            && (old.listeners.len() != listeners.len()
-                || listeners
-                    .iter()
-                    .any(|(port, (addr, _))| old.listeners.get(port).map(|p| p.0) != Some(*addr)))
-        {
-            return Err("增删或修改 TCP 监听地址需在本机修改配置并重启".into());
-        }
         Ok(Self {
             rules: routes,
             listeners: listeners
@@ -214,52 +204,11 @@ impl Streams {
                 .collect(),
         })
     }
-
-    // Pingora starts services independently and retries occupied ports. Fail early
-    // on a cold start, before the admin endpoint can advertise an unusable rule.
-    pub fn check_bindings(&self) -> Result<(), String> {
-        for &(addr, _) in self.listeners.values() {
-            let socket = if addr.is_ipv4() {
-                TcpSocket::new_v4()
-            } else {
-                TcpSocket::new_v6()
-            };
-            socket
-                .and_then(|socket| {
-                    socket.set_reuseaddr(true)?;
-                    socket.bind(addr)
-                })
-                .map_err(|e| format!("TCP 监听地址「{addr}」不可用 {e}"))?;
-        }
-        Ok(())
-    }
-
-    pub fn service(&self, live: Live) -> Option<Service<Proxy>> {
-        if self.listeners.is_empty() {
-            return None;
-        }
-        let mut service = Service::new(
-            "TCP".into(),
-            Proxy {
-                live,
-                prereads: Semaphore::new(512),
-            },
-        );
-        for (addr, _) in self.listeners.values() {
-            service.add_tcp(&addr.to_string());
-        }
-        Some(service)
-    }
-}
-
-pub struct Proxy {
-    live: Live,
-    prereads: Semaphore,
 }
 
 // Keep a byte-for-byte copy, including data coalesced with the last TLS record.
 // Acceptor only parses ClientHello. No certificate, key or TLS session is created.
-async fn preread(client: &mut Stream, hosts: &Hosts) -> Option<(Arc<Route>, Vec<u8>)> {
+async fn preread(client: &mut TcpStream, hosts: &Hosts) -> Option<(Arc<Route>, Vec<u8>)> {
     let mut input = client.take(64 * 1024);
     let mut bytes = Vec::with_capacity(4096);
     let mut acceptor = rustls::server::Acceptor::default();
@@ -281,18 +230,43 @@ async fn preread(client: &mut Stream, hosts: &Hosts) -> Option<(Arc<Route>, Vec<
     }
 }
 
-impl Proxy {
-    async fn route(&self, client: &mut Stream, port: u16) -> Option<(Arc<Route>, Vec<u8>)> {
-        // Drop the HTTP snapshot before waiting for bytes from the client.
-        let listener = self.live.load().streams.listeners.get(&port)?.1.clone();
-        match &*listener {
-            Listener::Tcp(r) => Some((r.clone(), Vec::new())),
-            Listener::Sni(hosts) => {
-                let _permit = self.prereads.try_acquire().ok()?;
+impl Listener {
+    async fn route(&self, client: &mut TcpStream) -> Option<(Arc<Route>, Vec<u8>)> {
+        match self {
+            Self::Tcp(r) => Some((r.clone(), Vec::new())),
+            Self::Sni(hosts) => {
+                static PREREADS: Semaphore = Semaphore::const_new(512);
+                let _permit = PREREADS.try_acquire().ok()?;
                 timeout(Duration::from_secs(5), preread(client, hosts))
                     .await
                     .ok()?
             }
+        }
+    }
+
+    async fn serve(self: Arc<Self>, mut client: TcpStream, ip: IpAddr) {
+        let _ = client.set_nodelay(true);
+        let Some((route, prefix)) = self.route(&mut client).await else {
+            return;
+        };
+        drop(self); // A long tunnel only needs its own route, not the entire SNI table.
+        let stats = &route.stats;
+        let r = &route.rule;
+        stats.connections.fetch_add(1, Relaxed);
+        if (!r.allow_clients.is_empty() && !r.allow_clients.iter().any(|net| net.contains(&ip)))
+            || stats
+                .active
+                .try_update(Relaxed, Relaxed, |n| {
+                    (r.max_connections == 0 || n < r.max_connections).then_some(n + 1)
+                })
+                .is_err()
+        {
+            stats.denied.fetch_add(1, Relaxed);
+            return;
+        }
+        let _active = Active(&stats.active);
+        if route.forward(client, prefix).await.is_err() {
+            stats.failures.fetch_add(1, Relaxed);
         }
     }
 }
@@ -346,7 +320,7 @@ impl Route {
         }
     }
 
-    async fn forward(&self, mut client: Stream, prefix: Vec<u8>) -> io::Result<()> {
+    async fn forward(&self, mut client: TcpStream, prefix: Vec<u8>) -> io::Result<()> {
         let (mut upstream, _lease) = self.connect().await?;
         upstream.set_nodelay(true)?;
         let idle = Duration::from_secs(self.rule.timeout_secs);
@@ -355,39 +329,6 @@ impl Route {
         }
         drop(prefix);
         relay::copy(&mut client, upstream, idle).await
-    }
-}
-
-#[async_trait]
-impl ServerApp for Proxy {
-    async fn process_new(
-        self: &Arc<Self>,
-        mut client: Stream,
-        _: &ShutdownWatch,
-    ) -> Option<Stream> {
-        let socket = client.get_socket_digest()?;
-        let port = socket.local_addr()?.as_inet()?.port();
-        let ip = socket.peer_addr()?.as_inet()?.ip().to_canonical();
-        let (route, prefix) = self.route(&mut client, port).await?;
-        let stats = &route.stats;
-        let r = &route.rule;
-        stats.connections.fetch_add(1, Relaxed);
-        if (!r.allow_clients.is_empty() && !r.allow_clients.iter().any(|net| net.contains(&ip)))
-            || stats
-                .active
-                .try_update(Relaxed, Relaxed, |n| {
-                    (r.max_connections == 0 || n < r.max_connections).then_some(n + 1)
-                })
-                .is_err()
-        {
-            stats.denied.fetch_add(1, Relaxed);
-            return None;
-        }
-        let _active = Active(&stats.active);
-        if route.forward(client, prefix).await.is_err() {
-            stats.failures.fetch_add(1, Relaxed);
-        }
-        None
     }
 }
 
@@ -508,12 +449,20 @@ mod tests {
     }
 
     #[test]
-    fn reload_pins_listener_addresses_and_preserves_counters() {
+    fn reload_changes_listeners_and_preserves_counters() {
         let source = BASE.to_owned() + &rule(10001, "a");
         let old = Snapshot::build(source.clone().into(), None, Path::new(".")).unwrap();
         let reload = |s: String| Snapshot::build(s.into(), Some(&old), Path::new("."));
-        assert!(reload(source.replace("127.0.0.1:10001", "0.0.0.0:10001")).is_err());
-        assert!(reload(BASE.to_owned()).is_err());
+        let moved = reload(source.replace("10001", "10002")).unwrap();
+        assert!(moved.streams.listeners.contains_key(&10002));
+        assert!(!moved.streams.listeners.contains_key(&10001));
+        assert!(
+            reload(BASE.to_owned())
+                .unwrap()
+                .streams
+                .listeners
+                .is_empty()
+        );
         let next = reload(source.replace("5001", "5002")).unwrap();
         assert!(Arc::ptr_eq(
             &old.streams.rules[0].stats,

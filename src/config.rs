@@ -295,28 +295,12 @@ impl Edit {
             if rule.aliases.is_empty() {
                 row.remove("aliases");
             }
-            let fields = toml_edit::ser::to_document(&rule).map_err(|e| e.to_string())?;
-            for (key, item) in fields.iter() {
-                if let Some(old) = row.get_mut(key).and_then(Item::as_value_mut) {
-                    if let Some(v) = item.as_value() {
-                        let decor = old.decor().clone();
-                        *old = v.clone();
-                        *old.decor_mut() = decor;
-                    }
-                } else if !matches!(
-                    (
-                        key,
-                        rule.cors.is_empty(),
-                        rule.timeout_secs,
-                        rule.max_body_mib
-                    ),
-                    ("cors", true, _, _)
-                        | ("timeout_secs", _, 3600, _)
-                        | ("max_body_mib", _, _, 200)
-                ) {
-                    row.insert(key, item.clone());
-                }
-            }
+            write_fields(row, &rule, |key| match key {
+                "cors" => rule.cors.is_empty(),
+                "timeout_secs" => rule.timeout_secs == hour(),
+                "max_body_mib" => rule.max_body_mib == body_limit(),
+                _ => false,
+            })?;
             if self.index.is_none() {
                 entries.push(table);
             }
@@ -328,4 +312,86 @@ impl Edit {
         }
         Ok(doc.to_string())
     }
+}
+
+// A TCP name identifies a rule within one revision. Renames are explicit,
+// and an omitted request body must never be interpreted as a deletion.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamEdit {
+    name: Option<String>,
+    rule: Option<crate::stream::Rule>,
+    #[serde(default)]
+    delete: bool,
+}
+
+impl StreamEdit {
+    pub fn apply(self, source: &str) -> Result<String, String> {
+        if self.delete == self.rule.is_some() || (self.delete && self.name.is_none()) {
+            return Err("请指定一项 TCP 规则操作".into());
+        }
+        let mut doc = source.parse::<DocumentMut>().map_err(|e| e.to_string())?;
+        let entries = doc
+            .entry("streams")
+            .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
+            .as_array_of_tables_mut()
+            .ok_or("请在 TOML 中使用 [[streams]] 定义 TCP 规则")?;
+        let index = self
+            .name
+            .as_deref()
+            .map(|name| {
+                entries
+                    .iter()
+                    .position(|r| r.get("name").and_then(Item::as_str) == Some(name))
+                    .ok_or("TCP 规则不存在")
+            })
+            .transpose()?;
+        if let Some(rule) = self.rule {
+            let mut table = Table::new();
+            let row = match index {
+                Some(i) => entries.get_mut(i).unwrap(),
+                None => &mut table,
+            };
+            if rule.sni.is_none() {
+                row.remove("sni");
+            }
+            write_fields(row, &rule, |key| match key {
+                "balance" => rule.balance.round_robin(),
+                "allow_clients" => rule.allow_clients.is_empty(),
+                "connect_secs" => rule.connect_secs == crate::stream::connect_timeout(),
+                "timeout_secs" => rule.timeout_secs == hour(),
+                "max_connections" => rule.max_connections == 0,
+                _ => false,
+            })?;
+            if index.is_none() {
+                entries.push(table);
+            }
+        } else if let Some(i) = index {
+            entries.remove(i);
+            if entries.is_empty() {
+                doc.remove("streams");
+            }
+        }
+        Ok(doc.to_string())
+    }
+}
+
+fn write_fields(
+    row: &mut Table,
+    rule: &impl Serialize,
+    default: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let fields = toml_edit::ser::to_document(rule).map_err(|e| e.to_string())?;
+    for (key, item) in fields.iter() {
+        if let Some(old) = row.get_mut(key).and_then(Item::as_value_mut) {
+            if let Some(v) = item.as_value() {
+                let decor = old.decor().clone();
+                *old = v.clone();
+                *old.decor_mut() = decor;
+            }
+        } else if !default(key) {
+            row.insert(key, item.clone());
+        }
+    }
+    Ok(())
 }

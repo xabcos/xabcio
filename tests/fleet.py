@@ -293,6 +293,7 @@ policy.status=204
                         str(self.tls),
                         str(self.root / "profile"),
                         str(offline.getsockname()[1]),
+                        str(port()),
                     ],
                     input=TOKEN,
                     text=True,
@@ -547,6 +548,49 @@ policy.status=204
         )
         assert len(rows) == 2
         assert len(operator_edit(route_id=rows[1]["id"], delete=True)) == 1
+        # Exercise structured TCP edits on a Node that started without TCP.
+        start = api("/api/state?node=gamma")
+        hot, other = port(), port()
+        rule = dict(name="internal", listen=f"127.0.0.1:{hot}",
+                    targets=[f"127.0.0.1:{self.up.server_port}"],
+                    allow_clients=["127.0.0.1/32"], balance="least_active")
+        def tcp_change(snapshot, **edit):
+            return dict(node="gamma", revision=snapshot["revision"], stream=edit)
+
+        def publish_stream(body):
+            preview = api("/api/changes", dict(body, dry_run=True))
+            assert preview["diff"][0]["stream"] == "internal"
+            draft = api("/api/changes", body)
+            result = api("/api/changes/" + draft["id"] + "/apply", {})
+            assert result["status"] == "applied"
+            return api("/api/state?node=gamma")
+
+        create = tcp_change(start, rule=rule)
+        api("/api/changes", dict(create, source=start["source"]), status=400)
+        api("/api/changes", dict(create, route_id="bogus"), status=400)
+        api("/api/changes", tcp_change(start, name="internal"), status=400)
+        for key in (op, editor):
+            api("/api/changes", dict(create, node="beta", revision=api("/api/state?node=beta")["revision"]), key=key, status=403)
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", hot))
+            occupied.listen()
+            api("/api/changes", dict(create, dry_run=True), status=422)
+        created = publish_stream(create)
+        assert created["streams"][0]["rule"]["balance"] == "least_active"
+        api("/api/changes", create, status=409)
+        conn = http.client.HTTPConnection("127.0.0.1", hot, timeout=3)
+        conn.request("GET", "/")
+        assert conn.getresponse().read() == b"alive"
+        conn.close()
+        moved = publish_stream(tcp_change(created, name="internal", rule=dict(
+            rule, listen=f"127.0.0.1:{other}", balance="round_robin", sni="test.local")))
+        assert moved["streams"][0]["sni"] == "test.local"
+        assert "least_active" not in moved["source"]
+        plain = publish_stream(tcp_change(moved, name="internal", rule=rule))
+        assert not plain["streams"][0]["sni"]
+        removed = publish_stream(tcp_change(plain, name="internal", delete=True))
+        assert "streams" not in removed and start["source"] == removed["source"]
+        print("TCP · structured owner edits, first and last listener, move, validation & stale revision OK", flush=True)
         before = api("/api/state?node=beta")
         assert before["streams"][0]["rule"]["timeout_secs"] == 31
         change = dict(node="beta", revision=before["revision"],

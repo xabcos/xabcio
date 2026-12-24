@@ -85,6 +85,20 @@ def ready():
     raise AssertionError("node did not start")
 
 
+def move_tcp(pid):
+    # Make the descriptor set differ from the one registered at boot.
+    # Both the original process and an upgraded successor must be able to do this.
+    old, new = g.tcp, g.port()
+    path = Path("xabcio.toml")
+    path.write_text(path.read_text().replace(f'listen="127.0.0.1:{old}"', f'listen="127.0.0.1:{new}"'))
+    assert g.manage("reload", revision=state()["revision"])[0] == 200
+    assert state()["pid"] == pid and g.call(new, "/hot")[0] == 200
+    with socket.socket() as probe:
+        probe.settimeout(1)
+        assert probe.connect_ex(("127.0.0.1", old)) != 0
+    g.tcp = new
+
+
 def run():
     old = ready()
     directory = os.open(".", os.O_RDONLY)
@@ -110,6 +124,7 @@ def run():
         assert result.returncode and state()["pid"] == old
     print("write lock, config reload, failed start OK", flush=True)
 
+    move_tcp(old)
     # Keep one SSE, one upgraded WebSocket and a TLS H2 stream on the old worker.
     with socket.create_connection(("127.0.0.1", g.edge), 12) as ws, ws.makefile("rb") as fp:
         nonce = base64.b64encode(os.urandom(16)).decode()
@@ -159,10 +174,12 @@ def run():
     print("existing TCP, HTTP/1 SSE, HTTP/2 TLS SSE and WebSocket frame complete", flush=True)
     if supervised:
         pid = state()["pid"]
+        move_tcp(pid)
         shutil.copy2(binary, "xabcio.next")
         system("reload", unit)
         assert state()["pid"] != pid
         assert g.call(g.edge)[0] == 200
+        assert g.call(g.tcp, "/after-second-transfer")[0] == 200
         time.sleep(7)
         assert not any(Path(f"/proc/{p}").exists() for p in (old, pid))
         system("is-active", unit)

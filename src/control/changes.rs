@@ -20,6 +20,7 @@ pub struct Proposal {
     pub node: String,
     revision: String,
     route_id: Option<String>,
+    stream: Option<crate::config::StreamEdit>,
     patch: Option<Value>,
     rule: Option<Rule>,
     #[serde(default)]
@@ -77,11 +78,21 @@ fn check_scope(k: &Key, rule: &Rule) -> ApiResult<()> {
 impl Proposal {
     fn render(self, key: &Key, old: &str, config: &Config) -> ApiResult<String> {
         let count = self.source.is_some() as u8
+            + self.stream.is_some() as u8
             + self.patch.is_some() as u8
             + self.rule.is_some() as u8
             + self.delete as u8;
         if count != 1 {
             return Err(bad("请指定一项路由操作"));
+        }
+        if let Some(edit) = self.stream {
+            if !key.owner() {
+                return Err(denied());
+            }
+            if self.route_id.is_some() {
+                return Err(bad("请指定一项路由操作"));
+            }
+            return edit.apply(old).map_err(|e| bad(&e));
         }
         if let Some(raw) = self.source {
             if !key.owner() {

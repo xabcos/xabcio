@@ -90,29 +90,29 @@ const fleet = (() => {
   }
   // Build the table once per revision. Polling must preserve focus and open drafts.
   function streams(rules) {
-    $('tcp').hidden = !rules?.length;
-    if (!rules?.length) {
+    if (!rules) {
       $('tcpRows').replaceChildren();
       return;
     }
-    $('tcpCount').textContent = tr('{0} 条规则', rules.length);
     const updates = [];
     const rows = rules.map((r, i) => {
-      const counts = ['active', 'connections', 'denied', 'failures'].map((key) => {
-        const value = node('span');
-        let last;
-        updates.push(() => {
-          if (last === r[key]) return;
-          last = r[key];
-          value.textContent = fmt(last);
-        });
-        return value;
-      });
-      const target = node('div');
-      let health, failovers;
-      updates.push(() => {
+      const counts = ['active', 'connections', 'denied', 'failures'].map((key) => ({ key, value: node('span') }));
+      const target = node('div', 'pairCell');
+      let row, health, failovers;
+      const search = [r.name, r.listen, r.sni, ...r.rule.targets, ...r.targets.map((t) => t.addr)].join(' ').toLowerCase();
+      const edit = btn('编辑', () => openRoute(i));
+      updates.push((query, filter) => {
         const next = targetStatus(r);
-        if (next === health && failovers === r.failovers) return;
+        const visible = (!filter || filter === next) && search.includes(query);
+        row ??= edit.closest('tr');
+        if (row.hidden === visible) row.hidden = !visible;
+        if (!visible) return false;
+        for (const c of counts) {
+          if (c.last === r[c.key]) continue;
+          c.last = r[c.key];
+          c.value.textContent = fmt(c.last);
+        }
+        if (next === health && failovers === r.failovers) return true;
         health = next;
         failovers = r.failovers;
         target.replaceChildren(badge(tr(statusNames[next]), next), node('small', '', r.rule.targets.join(', ')));
@@ -120,18 +120,25 @@ const fleet = (() => {
         if (r.rule.balance === 'least_active') details.push(tr('最少连接'));
         if (failovers) details.push(tr('已切换上游 {0} 次', fmt(failovers)));
         if (details.length) target.append(node('small', '', details.join(' · ')));
+        return true;
       });
-      target.className = 'pairCell';
-      return [cell(r.name, r.sni), r.listen, target, ...counts, btn('编辑配置', () => jumpTo('streams', i))];
+      return [cell(r.name, r.sni), r.listen, target, ...counts.map((c) => c.value), edit];
     });
     $('tcpRows').replaceChildren(table(
       ['规则 / SNI', '监听地址', '上游地址', '当前连接', '累计连接', '已拒绝', '转发失败', ''], rows,
+      '还没有 TCP 规则，点击「新建转发」添加第一个监听地址。',
     ));
-    return () => updates.forEach((update) => update());
+    return (query, filter) => {
+      let visible = 0;
+      for (const update of updates) if (update(query, filter)) visible++;
+      $('count').textContent = tr('{0} 条规则', visible);
+      $('tcpEmpty').hidden = !rules.length || visible > 0;
+      $('tcpRows').hidden = !$('tcpEmpty').hidden;
+    };
   }
   function diagnostics(routes) {
     const box = $('diagnostics');
-    box.hidden = !routes.length || routes.some((r) => !r.diagnostics);
+    box.hidden = tcpView || !routes.length || routes.some((r) => !r.diagnostics);
     if (box.hidden) {
       $('signals').textContent = '';
       $('breakdown').replaceChildren();
@@ -643,7 +650,8 @@ const fleet = (() => {
         if (index != null) p.route_id = state.routes[index].id;
         if (rule) p.rule = rule;
         else p.delete = true;
-      } else p.source = args.source;
+      } else if (args.stream) p.stream = args.stream;
+      else p.source = args.source;
       if (path === 'validate') {
         const preview = await request('changes', { ...p, dry_run: true });
         if (preview.diff.some((r) => r.stream || r.before?.route_order)) details(preview);
@@ -711,6 +719,9 @@ const fleet = (() => {
     diagnostics([]);
     panel = null;
     user = null;
+    tcpView = false;
+    $('search').value = $('filter').value = '';
+    $('protocols').hidden = $('tcp').hidden = $('tcpMetrics').hidden = true;
     selected = '';
     nodes = [];
     state = null;

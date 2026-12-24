@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "XABCIO",
-    "version": "0.4.0"
+    "version": "0.5.0"
   },
   "security": [
     {
@@ -1002,27 +1002,29 @@
           "delete": {
             "const": true
           },
+          "stream": { "$ref": "#/components/schemas/TcpEdit" },
           "source": {
             "type": "string",
-            "description": "Owner only. Full TOML. HTTP routes, TCP rules on unchanged listeners, and gateway.access_log can change at runtime."
+            "description": "Owner only. Full TOML. HTTP rules, TCP listeners and rules, and gateway.access_log can change at runtime."
           }
         },
         "required": ["node", "revision"],
         "additionalProperties": false,
         "oneOf": [
-          {
-            "required": ["route_id", "patch"]
-          },
-          {
-            "required": ["rule"]
-          },
-          {
-            "required": ["delete", "route_id"]
-          },
-          {
-            "required": ["source"]
-          }
-        ]
+          { "required": ["stream"] },
+          { "required": ["patch"] },
+          { "required": ["rule"] },
+          { "required": ["delete"] },
+          { "required": ["source"] }
+        ],
+        "dependentRequired": {
+          "patch": ["route_id"],
+          "delete": ["route_id"]
+        },
+        "dependentSchemas": {
+          "stream": { "not": { "required": ["route_id"] } },
+          "source": { "not": { "required": ["route_id"] } }
+        }
       },
       "Revision": {
         "type": "object",
@@ -1159,6 +1161,36 @@
           }
         }
       },
+      "TcpRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "listen", "targets"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "description": "Unique on this node, up to 128 UTF-8 bytes." },
+          "listen": { "type": "string", "description": "Local IP and port, e.g. 127.0.0.1:19000." },
+          "sni": { "type": ["string", "null"], "description": "Exact hostname for TLS passthrough. Omit for raw TCP." },
+          "targets": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 64, "uniqueItems": true },
+          "balance": { "enum": ["round_robin", "least_active"], "default": "round_robin" },
+          "allow_clients": { "type": "array", "items": { "type": "string" }, "description": "Client CIDRs. Empty allows all sources." },
+          "connect_secs": { "type": "integer", "minimum": 1, "maximum": 300, "default": 10 },
+          "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 3600 },
+          "max_connections": { "type": "integer", "minimum": 0, "default": 0 }
+        }
+      },
+      "TcpEdit": {
+        "type": "object",
+        "description": "Owner only. Omit name to create a rule. Supply the original name to replace or delete it. Preview checks new ports on the node, then releases them.",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" },
+          "rule": { "$ref": "#/components/schemas/TcpRule" },
+          "delete": { "const": true }
+        },
+        "oneOf": [
+          { "required": ["rule"], "not": { "required": ["delete"] } },
+          { "required": ["name", "delete"], "not": { "required": ["rule"] } }
+        ]
+      },
       "TcpStream": {
         "type": "object",
         "description": "A TCP forwarding rule. Counters are per rule name and node process. Unmatched TLS handshakes do not belong to any rule.",
@@ -1183,19 +1215,8 @@
             }
           },
           "rule": {
-            "type": "object",
-            "description": "Full rule in state and routes only. Edit via an owner TOML change.",
-            "properties": {
-              "name": { "type": "string" },
-              "listen": { "type": "string" },
-              "sni": { "type": ["string", "null"] },
-              "targets": { "type": "array", "items": { "type": "string" } },
-              "balance": { "enum": ["round_robin", "least_active"], "default": "round_robin" },
-              "allow_clients": { "type": "array", "items": { "type": "string" } },
-              "connect_secs": { "type": "integer", "default": 10 },
-              "timeout_secs": { "type": "integer", "default": 3600 },
-              "max_connections": { "type": "integer", "default": 0 }
-            }
+            "$ref": "#/components/schemas/TcpRule",
+            "description": "Full TCP rule in state and routes, omitted in stats."
           }
         }
       },

@@ -13,7 +13,7 @@ The console opens in Chinese by default. Select **EN** in the upper-right corner
 
 ## TCP forwarding
 
-Use `[[streams]]` for raw TCP and TLS passthrough on dedicated listeners. An optional exact SNI name selects the backend from the initial TLS ClientHello. The backend handles TLS. Rules on existing listeners can be updated live through an owner TOML change. Adding or removing a listener requires a restart. Domain-scoped keys cannot read or change TCP rules. See the [loopback example](examples/streams.toml) and [TCP reference in Chinese](docs/streams.md).
+Use `[[streams]]` for raw TCP and TLS passthrough on dedicated listeners. An optional exact SNI name selects the backend from the initial TLS ClientHello. The backend handles TLS. Owners can add, edit and remove listeners under **Routes → TCP**, through the API or in TOML. Changes apply to new connections. Existing tunnels keep their original rules. Domain-scoped keys cannot read or change TCP rules. See the [loopback example](examples/streams.toml) and [TCP reference in Chinese](docs/streams.md).
 
 ## Load balancing
 

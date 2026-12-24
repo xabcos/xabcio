@@ -75,6 +75,7 @@ with tempfile.TemporaryDirectory(dir=".") as work:
         Path(conf).write_text(
             base
             + "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+            + "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n"
             + "extendedKeyUsage="
             + purpose
             + "\nsubjectAltName=DNS:"
