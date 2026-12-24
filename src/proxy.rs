@@ -1,4 +1,4 @@
-use crate::{access, cache, files, router::Route, tls::Identity};
+use crate::{access, cache, files, router::Route, tls::Identity, upstream::Lease};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderValue, Method};
@@ -10,6 +10,7 @@ use pingora::{
     modules::http::HttpModules,
     prelude::HttpPeer,
     proxy::{FailToProxy, ProxyHttp, Session},
+    upstreams::peer::Peer,
 };
 use std::{
     net::IpAddr,
@@ -29,6 +30,7 @@ enum Destination {
 #[derive(Default)]
 pub struct Context {
     route: Option<Arc<Route>>,
+    lease: Option<Lease>,
     origin: Option<HeaderValue>,
     received: u64,
     client: Option<IpAddr>,
@@ -336,11 +338,37 @@ impl ProxyHttp for Proxy {
     }
 
     async fn upstream_peer(&self, _: &mut Session, ctx: &mut Context) -> Result<Box<HttpPeer>> {
-        ctx.route
+        let target = ctx
+            .route
             .as_ref()
             .and_then(|r| r.select())
-            .map(|p| Box::new(p.clone()))
-            .ok_or_else(|| Error::new(HTTPStatus(502)))
+            .ok_or_else(|| Error::new(HTTPStatus(502)))?;
+        ctx.lease = target.track();
+        Ok(Box::new(target.peer.clone()))
+    }
+
+    fn fail_to_connect(
+        &self,
+        _: &mut Session,
+        peer: &HttpPeer,
+        ctx: &mut Context,
+        mut error: Box<Error>,
+    ) -> Box<Error> {
+        // TCP reachability is shared. Never penalize an address for a TLS,
+        // application or downstream error, or replay the failed HTTP request.
+        let network = matches!(
+            error.etype(),
+            ErrorType::ConnectRefused | ErrorType::ConnectNoRoute
+        ) || (!peer.tls() && error.etype() == &ErrorType::ConnectTimedout);
+        if network
+            && let Some(route) = &ctx.route
+            && let Some(addr) = peer.address().as_inet()
+            && let Some(target) = route.targets.iter().find(|t| t.addr == *addr)
+        {
+            target.defer();
+        }
+        error.set_retry(false);
+        error
     }
 
     async fn upstream_request_filter(

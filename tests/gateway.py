@@ -144,6 +144,18 @@ def manage(op="state", **params):
 
 def certs():
     for name in ["public", "private", "client", "console"]:
+        # Each short-lived test identity is its own trust anchor. Make its
+        # constraints explicit for both LibreSSL and strict OpenSSL clients.
+        Path("test.cnf").write_text(f"""[req]
+distinguished_name=dn
+x509_extensions=identity
+[dn]
+[identity]
+basicConstraints=critical,CA:TRUE,pathlen:0
+keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign,cRLSign
+subjectAltName=DNS:{name}.local
+subjectKeyIdentifier=hash
+""")
         subprocess.run(
             [
                 "openssl",
@@ -151,6 +163,7 @@ def certs():
                 "-x509",
                 "-newkey",
                 "rsa:2048",
+                "-config", "test.cnf",
                 "-nodes",
                 "-days",
                 "1",
@@ -387,6 +400,44 @@ def checks():
     conn.close()
     print("balanced targets and public cache", flush=True)
     assert {json.loads(call(edge)[1])["port"] for _ in range(4)} == {a, b}
+    # A held SSE request must stay on its origin while short calls prefer the other.
+    conn, resp = call(edge, "/keep", host="least.local", raw=True)
+    assert resp.read(1) == b"A"
+    assert [t["active"] for t in stats("least")["targets"]] == [1, 0]
+    for _ in range(4):
+        assert json.loads(call(edge, host="least.local")[1])["port"] == b
+        deadline = time.monotonic() + 3
+        while stats("least")["targets"][1]["active"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    proceed.set()
+    assert resp.read() == b"B"
+    conn.close()
+    proceed.clear()
+    deadline = time.monotonic() + 3
+    while any(t["active"] for t in stats("least")["targets"]):
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert {json.loads(call(edge, host="least.local")[1])["port"] for _ in range(4)} == {a, b}
+    assert all("active" not in t for t in stats()["targets"])
+    print("least_active · SSE isolation, release and fair ties OK", flush=True)
+    # Stop the idle origin between scheduled checks. The initial POST must fail
+    # exactly once, subsequent calls must prefer the busy but reachable origin.
+    assert all(t["health"] == "up" for t in stats("outage")["targets"])
+    conn, resp = call(edge, "/keep", host="outage.local", raw=True)
+    assert resp.read(1) == b"A"
+    spare.close()
+    sent = len(hits)
+    assert call(edge, "/once", "POST", "outage.local", body=b"one")[0] == 502
+    assert len(hits) == sent
+    for _ in range(4):
+        assert call(edge, "/after", host="outage.local")[0] == 200
+    assert hits[sent:] == [(a, "/after")] * 4
+    proceed.set()
+    assert resp.read() == b"B"
+    conn.close()
+    proceed.clear()
+    print("least_active · connection failure de-prioritized without replay OK", flush=True)
     assert call(edge, "/public")[2]["x-cache-status"] == "MISS"
     assert call(edge, "/public")[2]["x-cache-status"] == "HIT"
     for expected in ("MISS", "HIT"):
@@ -523,6 +574,9 @@ if __name__ == "__main__":
         for srv in servers:
             threading.Thread(target=srv.serve_forever, daemon=True).start()
         a, b = [s.server_port for s in servers]
+        spare = socket.socket()
+        spare.bind(("127.0.0.1", 0))
+        spare.listen(4)
         edge, admin, https = port(), port(), port()
         certs()
         Path("download.bin").write_bytes(bytes(range(256)) * 65536)
@@ -557,6 +611,18 @@ path="/"
 cors=["https://console.example"]
 max_body_mib=1
 targets=["127.0.0.1:{a}","127.0.0.1:{b}"]
+[[routes]]
+name="least"
+host="least.local"
+path="/"
+targets=["127.0.0.1:{a}","127.0.0.1:{b}"]
+policy.balance="least_active"
+[[routes]]
+name="outage"
+host="outage.local"
+path="/"
+targets=["127.0.0.1:{a}","127.0.0.1:{spare.getsockname()[1]}"]
+policy.balance="least_active"
 [[routes]]
 name="special"
 host="test.local"
@@ -627,6 +693,7 @@ timeout_secs=1
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+            spare.close()
             for srv in servers:
                 srv.shutdown()
                 srv.server_close()
@@ -635,6 +702,7 @@ timeout_secs=1
         # Only the two subsequent GETs and the shutdown stream log a 200.
         assert Counter(" ".join(line.split()[:3]) for line in lines) == {
             "test POST 429": 1,
+            "outage POST 502": 1,
             "test GET 503": 1,
             "test GET 0": 1,
             "maintenance GET 503": 1,

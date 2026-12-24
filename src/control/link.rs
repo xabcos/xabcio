@@ -56,6 +56,24 @@ impl Link {
             return Err("stale heartbeat".into());
         }
         let report = Arc::make_mut(&mut self.report);
+        if let Some(streams) = report.get_mut("streams").and_then(Value::as_array_mut) {
+            let updates = stats["streams"]
+                .as_array_mut()
+                .filter(|v| v.len() == streams.len())
+                .ok_or("invalid stream counters")?;
+            for (row, update) in streams.iter_mut().zip(updates) {
+                for key in [
+                    "connections",
+                    "active",
+                    "failures",
+                    "denied",
+                    "failovers",
+                    "targets",
+                ] {
+                    row[key] = update[key].take();
+                }
+            }
+        }
         let rows = report["routes"].as_array_mut().ok_or("no prior report")?;
         let updates = stats["routes"].as_array_mut().ok_or("invalid report")?;
         if rows.len() != updates.len() {
@@ -206,7 +224,9 @@ impl Hub {
             if r.code == 200 && !matches!(cmd, Command::Validate { .. }) {
                 let state = if let Some(source) = r.data["source"].as_str() {
                     let cfg = crate::config::Config::parse(source)?;
-                    if r.data["routes"].as_array().map(Vec::len) != Some(cfg.routes.len()) {
+                    if r.data["routes"].as_array().map(Vec::len) != Some(cfg.routes.len())
+                        || r.data["streams"].as_array().map_or(0, Vec::len) != cfg.streams.len()
+                    {
                         return Err("invalid node state".into());
                     }
                     revision = r.data["revision"]

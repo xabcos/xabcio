@@ -65,6 +65,7 @@ class Fleet:
         self.tls, self.control = port(), port()
         self.private = None if os.getenv("SINGLE_LISTENER") else port()
         self.ports = {}
+        self.tcp = {}
         for name in ["ca", "control", *["node-" + k for k in (*PEERS, "unknown")]]:
             subprocess.run(
                 [sys.executable, str(ROOT / "deploy/identity"), "pki", name],
@@ -94,12 +95,22 @@ class Fleet:
                 if name == "alpha"
                 else ""
             )
+            stream = ""
+            if name != "gamma":
+                self.tcp[name] = port()
+                stream = f"""[[streams]]
+name="{name} TCP"
+listen="127.0.0.1:{self.tcp[name]}"
+balance="least_active"
+targets=["127.0.0.1:{self.up.server_port}"]
+timeout_secs=31
+"""
             (root / (name + ".toml")).write_text(f'''[gateway]
 listen="127.0.0.1:{self.ports[name]}"
 admin="127.0.0.1:{port()}"
 threads=1
 {tls}
-[[routes]]
+{stream}[[routes]]
 name="{name} API"
 host="api.{name}.example"
 path="/"
@@ -401,6 +412,24 @@ policy.status=204
         assert [r["id"] for r in api("/api/nodes", key=editor)] == ["beta"]
         assert editor not in json.dumps(api("/api/keys"))
         assert "source" not in api("/api/state?node=beta", key=editor)
+        for view in ("state", "stats", "metrics", "routes"):
+            assert "streams" not in api(f"/api/{view}?node=beta", key=editor)
+        assert "streams" not in api("/api/state?node=gamma")
+        tcp = http.client.HTTPConnection("127.0.0.1", self.tcp["beta"], timeout=3)
+        try:
+            tcp.request("GET", "/tcp")
+            assert tcp.getresponse().read() == b"alive"
+        finally:
+            tcp.close()
+        def tcp_idle():
+            stream = api("/api/stats?node=beta")["streams"][0]
+            return stream["connections"] >= 1 and stream["active"] == 0
+
+        eventually(tcp_idle)
+        stream = api("/api/stats?node=beta")["streams"][0]
+        assert stream["name"] == "beta TCP" and "rule" not in stream
+        assert stream["targets"][0]["health"] == "up"
+        assert stream["failovers"] == 0 and stream["targets"][0]["active"] == 0
         state = api("/api/routes?node=beta", key=editor)
         assert len(state["routes"]) == 1
         visible = api("/api/metrics?node=beta", key=editor)["routes"]
@@ -446,6 +475,20 @@ policy.status=204
         prev = api("/api/changes", {**req, "dry_run": True}, key=editor)
         assert prev["id"] is None and prev["diff"][0]["after"]["timeout_secs"] == 90
         assert not api("/api/changes", key=editor)
+        # A scoped publication must not expose errors from other snapshot fields.
+        alpha_key = mint("operator", nodes=["alpha"], domains=["api.alpha.example"])["token"]
+        alpha = api("/api/routes?node=alpha", key=alpha_key)
+        proposal = dict(node="alpha", revision=alpha["revision"],
+                        route_id=alpha["routes"][0]["id"], patch={"timeout_secs": 81})
+        change = api("/api/changes", proposal, key=alpha_key)
+        cert = self.root / "pki/control.pem"
+        saved = cert.rename(cert.with_suffix(".saved"))
+        try:
+            result = api("/api/changes/" + change["id"] + "/apply", {}, key=alpha_key, status=422)
+            assert result["error"] == "节点拒绝配置"
+        finally:
+            saved.rename(cert)
+        assert api("/api/routes?node=alpha")["revision"] == alpha["revision"]
         print("role, node, domain, IP, target scope · dry run", flush=True)
         stale = api("/api/changes", req, key=editor)
         d = api("/api/changes", req, key=editor)
@@ -504,6 +547,26 @@ policy.status=204
         )
         assert len(rows) == 2
         assert len(operator_edit(route_id=rows[1]["id"], delete=True)) == 1
+        before = api("/api/state?node=beta")
+        assert before["streams"][0]["rule"]["timeout_secs"] == 31
+        change = dict(node="beta", revision=before["revision"],
+                      source=before["source"].replace("timeout_secs=31", "timeout_secs=42"))
+        api("/api/changes", change, key=op, status=403)
+        preview = api("/api/changes", {**change, "dry_run": True})
+        assert preview["stream_count"] == 1 and len(preview["diff"]) == 1
+        assert preview["diff"][0]["stream"] == "beta TCP"
+        assert preview["diff"][0]["after"]["timeout_secs"] == 42
+        draft = api("/api/changes", change)
+        path = "/api/changes/" + draft["id"]
+        api(path, key=op, status=404)
+        assert api(path + "/apply", {})["status"] == "applied"
+        current = api("/api/state?node=beta")
+        assert current["streams"][0]["rule"]["timeout_secs"] == 42
+        revert = "/api/deployments/" + draft["id"] + "/rollback"
+        api(revert, {"revision": current["revision"]}, key=op, status=404)
+        api(revert, {"revision": current["revision"]})
+        assert api("/api/state?node=beta")["source"] == before["source"]
+        print("TCP · heartbeat, owner-only visibility, preview, apply & rollback OK", flush=True)
         key_id = k["key"]["id"]
         removed = api("/api/keys/" + key_id, method="DELETE")
         assert removed["id"] == key_id and removed["revoked_at"] and "digest" not in removed
@@ -674,6 +737,11 @@ policy.status=204
         propose(existing, 403)
         propose(exact, 403, targets=["127.0.0.1:1"])
         assert propose(exact, dry_run=True)["validation"] == "node"
+        # Node validation checks the whole snapshot. Only owners get its raw errors.
+        loop = f"127.0.0.1:{self.tcp['beta']}"
+        scoped = api("/api/keys", dict(grant, upstream_policy="exact", targets=[loop]))["token"]
+        assert propose(scoped, 422, dry_run=True, targets=[loop])["error"] == "节点拒绝配置"
+        assert loop in propose(TOKEN, 422, dry_run=True, targets=[loop])["error"]
         propose(status=403, aliases=["outside.test"])
         propose(status=422, targets=["missing-port"])
         catalog.write_text("# No services registered yet\n")

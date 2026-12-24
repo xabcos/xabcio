@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "XABCIO",
-    "version": "0.3.7"
+    "version": "0.4.0"
   },
   "security": [
     {
@@ -1004,7 +1004,7 @@
           },
           "source": {
             "type": "string",
-            "description": "Owner only. Full TOML. Only routes and gateway.access_log may change at runtime."
+            "description": "Owner only. Full TOML. HTTP routes, TCP rules on unchanged listeners, and gateway.access_log can change at runtime."
           }
         },
         "required": ["node", "revision"],
@@ -1146,11 +1146,55 @@
             "type": "boolean",
             "description": "Returned on proposal. Stop and request owner approval if true or if status is review."
           },
+          "stream_count": {
+            "type": "integer",
+            "description": "Number of TCP rules when previewing a configuration with TCP listeners as owner."
+          },
           "diff": {
             "type": "array",
-            "description": "Before and after values for rule or gateway changes. Owner previews include route_order arrays of {id, name} when rules move or a new rule precedes a retained rule. Configuration order breaks ties between matching routes of equal priority.",
+            "description": "Before and after values for rule or gateway changes. TCP changes include stream (the rule name) and are visible only to the owner. Owner previews include route_order arrays of {id, name} when rules move or a new rule precedes a retained rule. Configuration order breaks ties between matching routes of equal priority.",
             "items": {
               "type": "object"
+            }
+          }
+        }
+      },
+      "TcpStream": {
+        "type": "object",
+        "description": "A TCP forwarding rule. Counters are per rule name and node process. Unmatched TLS handshakes do not belong to any rule.",
+        "properties": {
+          "name": { "type": "string" },
+          "listen": { "type": "string" },
+          "sni": { "type": ["string", "null"], "description": "Exact TLS server name, or null for raw TCP." },
+          "active": { "type": "integer" },
+          "connections": { "type": "integer", "description": "Matched connections including denials." },
+          "denied": { "type": "integer", "description": "Rejected by the client ACL or connection limit." },
+          "failovers": { "type": "integer", "description": "Successful alternate TCP connections before any data was sent." },
+          "failures": { "type": "integer", "description": "Unavailable peers, connection or relay errors. Normal idle expiry is excluded." },
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "addr": { "type": "string" },
+                "active": { "type": "integer", "description": "In-flight connections for this rule and address. Only present with least_active." },
+                "health": { "enum": ["pending", "up", "down"] }
+              }
+            }
+          },
+          "rule": {
+            "type": "object",
+            "description": "Full rule in state and routes only. Edit via an owner TOML change.",
+            "properties": {
+              "name": { "type": "string" },
+              "listen": { "type": "string" },
+              "sni": { "type": ["string", "null"] },
+              "targets": { "type": "array", "items": { "type": "string" } },
+              "balance": { "enum": ["round_robin", "least_active"], "default": "round_robin" },
+              "allow_clients": { "type": "array", "items": { "type": "string" } },
+              "connect_secs": { "type": "integer", "default": 10 },
+              "timeout_secs": { "type": "integer", "default": 3600 },
+              "max_connections": { "type": "integer", "default": 0 }
             }
           }
         }
@@ -1158,6 +1202,11 @@
       "State": {
         "type": "object",
         "properties": {
+          "streams": {
+            "type": "array",
+            "description": "Owner only, omitted on nodes without TCP forwarding. Separate from HTTP route diagnostics.streams.",
+            "items": { "$ref": "#/components/schemas/TcpStream" }
+          },
           "gateway": {
             "type": "object",
             "description": "Owner only, in /api/state and /api/routes.",
@@ -1205,6 +1254,18 @@
                 },
                 "active": {
                   "type": "integer"
+                },
+                "targets": {
+                  "type": "array",
+                  "description": "Resolved upstream addresses. With policy.balance set to least_active in TOML, active counts upstream requests for this route and address.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "addr": { "type": "string" },
+                      "health": { "enum": ["pending", "up", "down"] },
+                      "active": { "type": "integer" }
+                    }
+                  }
                 },
                 "diagnostics": {
                   "type": "object",

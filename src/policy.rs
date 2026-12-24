@@ -1,5 +1,8 @@
 // Optional per-route behaviour. Expressions and response headers are compiled on publication.
-use crate::config::{Gateway, Rule};
+use crate::{
+    config::{Gateway, Rule},
+    upstream::Balance,
+};
 use http::{HeaderMap, HeaderName, HeaderValue, Uri};
 use ipnet::IpNet;
 use regex::{Regex, RegexBuilder};
@@ -13,6 +16,8 @@ pub struct Policy {
     pub pattern: Option<String>,
     pub max_body_kib: Option<u64>,
     pub connect_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Balance::round_robin")]
+    pub balance: Balance,
     pub file: Option<String>,
     pub acme: bool,
     pub redirect: Option<String>,
@@ -74,7 +79,7 @@ impl Policy {
             || self.status.is_some_and(|s| !(200..=599).contains(&s))
             || self.exact && self.pattern.is_some()
             || self.trusted_only && g.trusted_proxies.is_empty()
-            || self.public_cache && r.targets.is_empty()
+            || (self.public_cache || !self.balance.round_robin()) && r.targets.is_empty()
         {
             return Err(format!("「{}」路由策略组合或范围无效", r.name));
         }

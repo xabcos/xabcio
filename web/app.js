@@ -103,7 +103,7 @@ async function request(path, body, method, bearer = auth) {
   return data;
 }
 const statusNames = { pending: '检测中', up: '可用', mixed: '部分可用', down: '不可达', local: '本地响应' };
-function status(route) {
+function targetStatus(route) {
   const nodes = route.targets;
   if (!nodes.length) return 'local';
   if (nodes.some((t) => t.health === 'pending')) return 'pending';
@@ -123,7 +123,10 @@ function destination(rule) {
   const dest = node('span', 'destination');
   if (rule.targets.length) {
     dest.textContent = rule.targets[0];
-    if (rule.targets.length > 1) dest.append(node('small', '', tr('另有 {0} 个地址', rule.targets.length - 1)));
+    const details = [];
+    if (rule.targets.length > 1) details.push(tr('另有 {0} 个地址', rule.targets.length - 1));
+    if (p.balance === 'least_active') details.push(tr('最少在途请求'));
+    if (details.length) dest.append(node('small', '', details.join(' · ')));
   } else {
     const label = p.file ? tr('静态文件') + ' · ' + p.file : p.acme ? tr('ACME 验证') : p.redirect ? tr('301 重定向')
       : p.status ? 'HTTP ' + p.status : tr('本地响应');
@@ -252,7 +255,7 @@ function drawSite(site, query, filter, reset) {
   let requests = 0, failures = 0;
   const conditions = new Set();
   for (const entry of rules) {
-    entry.health = status(entry.route);
+    entry.health = targetStatus(entry.route);
     conditions.add(entry.health);
     requests += entry.route.requests;
     failures += entry.route.failures;
@@ -345,6 +348,7 @@ function metrics(reset) {
   if ($('routes').hidden) return;
   if (state.rebuildSites) {
     state.sites = groupSites(state.routes, state.sites);
+    state.updateStreams = fleet.streams(state.streams);
     state.rebuildSites = false;
     $('listeners').textContent = state.gateway
       ? [state.gateway.listen, state.gateway.https].filter(Boolean).join('  /  ')
@@ -357,6 +361,7 @@ function metrics(reset) {
   $('requests').textContent = fmt(requests);
   $('inflight').textContent = fmt(total('active'));
   $('errors').textContent = fmt(total('failures'));
+  state.updateStreams?.();
   fleet.diagnostics(state.routes);
   $('uptime').textContent = tr('已运行 {0}', uptime(state.uptime));
   chart();
@@ -409,6 +414,7 @@ async function refresh(force = false) {
       if (fleet.active && !['routes', 'config'].includes(fleet.page)) fleet.navigate();
     } else {
       state.routes.forEach((r, i) => Object.assign(r, { diagnostics: null }, next.routes[i]));
+      state.streams?.forEach((r, i) => Object.assign(r, next.streams?.[i]));
       state.uptime = next.uptime;
       metrics(false);
     }
@@ -451,6 +457,8 @@ function describeDraft() {
   $('result').textContent = check?.error ? problem(check.error)
     : check ? tr('校验通过 · {0} 条路由', check.count)
     : dirty ? tr('保存前会再次校验') : tr('{0} 条路由已载入', state.routes.length);
+  const streams = check ? check.streams : !dirty && state.streams?.length;
+  if (streams) $('result').textContent += ' · ' + tr('{0} 条 TCP 规则', streams);
 }
 function ask(title, text, ok, ...args) {
   $('confirmTitle').textContent = tr(title);
@@ -557,7 +565,7 @@ async function update(path, body = {}, inDrawer = false) {
       return;
     }
     if (path === 'validate') {
-      state.validation = { count: res.count };
+      state.validation = { count: res.count, streams: res.stream_count };
       describeDraft();
       return;
     }
@@ -602,10 +610,15 @@ $('remove').onclick = async () => {
 };
 $('jump').onclick = () => {
   $('drawer').close();
+  jumpTo('routes', index);
+};
+function jumpTo(section, at) {
   location.hash = 'config';
+  if (dirty) return note(tr('请先保存或放弃 TOML 草稿'));
   requestAnimationFrame(() => {
     const raw = $('raw'),
-      offset = [...raw.value.matchAll(/^\s*\[\[routes\]\]/gm)][index]?.index || 0;
+      offset = [...raw.value.matchAll(/^[ \t]*\[\[\s*(routes|streams)\s*\]\]/gm)]
+        .filter((m) => m[1] === section)[at]?.index || 0;
     raw.focus();
     raw.setSelectionRange(offset, offset);
     raw.scrollTop = Math.max(
@@ -613,7 +626,7 @@ $('jump').onclick = () => {
       (raw.value.slice(0, offset).split('\n').length - 2) * parseFloat(getComputedStyle(raw).lineHeight),
     );
   });
-};
+}
 $('cancel').onclick = $('close').onclick = () => $('drawer').close();
 $('new').onclick = () => openRoute(null);
 $('search').oninput = $('filter').onchange = drawTable;

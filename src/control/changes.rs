@@ -56,6 +56,15 @@ fn source(s: &Value) -> ApiResult<&str> {
 fn parse(s: &str) -> ApiResult<Config> {
     Config::parse(s).map_err(|e| Answer::error(422, &e))
 }
+// A node validates the entire snapshot, including private upstream addresses.
+fn node_error(key: &Key, error: Answer) -> Answer {
+    if error.code == 422 && !key.owner() {
+        Answer::error(422, "节点拒绝配置")
+    } else {
+        error
+    }
+}
+
 fn check_scope(k: &Key, rule: &Rule) -> ApiResult<()> {
     if k.owner() {
         return Ok(());
@@ -201,12 +210,20 @@ fn diff(before: &str, after: &str, owner: bool) -> Value {
                         (id, json!(r))
                     })
                     .collect::<BTreeMap<_, _>>();
-                (c.gateway.access_log, routes, order)
+                let streams = if owner {
+                    c.streams
+                        .iter()
+                        .map(|r| (r.name.clone(), json!(r)))
+                        .collect::<BTreeMap<_, _>>()
+                } else {
+                    BTreeMap::new()
+                };
+                (c.gateway.access_log, routes, order, streams)
             })
             .unwrap_or_default()
     };
-    let (old_log, a, old_order) = map(before);
-    let (new_log, b, new_order) = map(after);
+    let (old_log, a, old_order, old_streams) = map(before);
+    let (new_log, b, new_order, new_streams) = map(after);
     let mut out = Vec::new();
     if old_log != new_log {
         out.push(json!({"before":{"access_log":old_log},"after":{"access_log":new_log}}));
@@ -231,6 +248,16 @@ fn diff(before: &str, after: &str, owner: bool) -> Value {
     for id in a.keys().chain(b.keys().filter(|i| !a.contains_key(*i))) {
         if a.get(id) != b.get(id) {
             out.push(json!({"route_id":id,"before":a.get(id),"after":b.get(id)}));
+        }
+    }
+    for name in old_streams
+        .keys()
+        .chain(new_streams.keys().filter(|n| !old_streams.contains_key(*n)))
+    {
+        if old_streams.get(name) != new_streams.get(name) {
+            out.push(
+                json!({"stream":name,"before":old_streams.get(name),"after":new_streams.get(name)}),
+            );
         }
     }
     Value::Array(out)
@@ -293,7 +320,7 @@ impl Hub {
         let after = p.render(key, before, &current)?;
         let next = parse(&after)?;
         if !current.gateway.can_reload(&next.gateway) {
-            return Err(bad("热更新只允许修改路由和 gateway.access_log"));
+            return Err(bad("修改网关监听地址等设置需在本机修改并重启"));
         }
         let review = needs_review(key, &n.id, &current, &next).await?;
         if !review {
@@ -301,7 +328,8 @@ impl Hub {
                 revision: revision.clone(),
                 source: after.clone(),
             })
-            .await?;
+            .await
+            .map_err(|e| node_error(key, e))?;
         }
         if !dry && after == before {
             return Err(bad("配置没有变化"));
@@ -327,6 +355,9 @@ impl Hub {
         }
         let mut view = r.detail(key);
         view["count"] = json!(next.routes.len());
+        if key.owner() && !next.streams.is_empty() {
+            view["stream_count"] = json!(next.streams.len());
+        }
         view["validation"] = json!(if review { "static" } else { "node" });
         view["requires_owner"] = json!(review || key.grant.role == Role::Editor);
         if dry {
@@ -418,7 +449,7 @@ impl Hub {
             Err(e) if e.code < 500 => {
                 r.reason = Some("节点拒绝配置".into());
                 r.mark(self, "failed")?;
-                Err(e)
+                Err(node_error(key, e))
             }
             _ => Err(Answer {
                 code: 503,

@@ -126,32 +126,47 @@ class Worker:
         require(reply["code"] == 200, "Control refused the health check")
         return {n["id"]: n["revision"] for n in reply["data"] if n["online"]}
 
-    def state(self):
+    def snapshot(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
             conn.request("GET", "/api/state", headers={"X-Xabcio": "1",
                          "Authorization": "Bearer " + self.token})
             response = conn.getresponse()
             require(response.status == 200, "local admin check failed")
-            data = json.loads(response.read())
+            return json.loads(response.read())
         finally:
             conn.close()
+
+    def state(self, wait_tcp=False):
+        data = self.snapshot()
+        # The installed reload helper waits for HTTP probes. A newly promoted
+        # process may still be finishing its first TCP checks.
+        if wait_tcp:
+            deadline = time.monotonic() + 5
+            while any(t["health"] == "pending"
+                      for r in data.get("streams", []) for t in r["targets"]):
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+                data = self.snapshot()
         require(data["pid"] == pid(NODE), "systemd and admin PID differ")
         require(running_image_matches(data),
                 "running Node differs from the installed binary")
         require(data["source"].encode() == Path("xabcio.toml").read_bytes(),
                 "disk configuration differs from the running snapshot")
         targets = set()
-        for route in data["routes"]:
+        streams = data.get("streams", [])
+        for route in data["routes"] + streams:
             for target in route["targets"]:
                 require(target["health"] == "up", "unhealthy upstream")
                 targets.add(target["addr"])
-            if self.promoted:
+        if self.promoted:
+            for route in data["routes"]:
                 counts = route["diagnostics"]
                 require(counts["gateway_5xx"] == counts.get("configured_5xx", 0),
                         "new Node reported unexpected gateway 5xx")
         return dict(pid=data["pid"], build=data["build"], revision=data["revision"],
-                    routes=len(data["routes"]), targets=len(targets), digest=digest(LIVE))
+                    routes=len(data["routes"]) + len(streams), targets=len(targets), digest=digest(LIVE))
 
     def inspect(self, control, lock):
         require(self.control == control, "unexpected Control host")
@@ -218,7 +233,7 @@ class Worker:
                     NEXT.unlink()
             require(pid(NODE) != self.before["pid"], "Node handoff not confirmed")
             self.promoted = True
-        current = self.state()
+        current = self.state(wait_tcp=self.promoted)
         require(current["digest"] == self.expected and current["build"] == self.version,
                 "incorrect Node build")
         if self.control and not os.path.samefile(f"/proc/{pid(CONTROL)}/exe", LIVE):

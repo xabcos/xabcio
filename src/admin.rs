@@ -238,11 +238,7 @@ impl Control {
                     entry["diagnostics"]["configured_5xx"] = json!(configured);
                 }
             }
-            let targets = r
-                .targets
-                .iter()
-                .map(|t| json!({"addr": t.addr, "health": t.status()}));
-            entry["targets"] = Value::Array(targets.collect());
+            entry["targets"] = r.targets.report();
             if full {
                 entry["rule"] = json!(r.rule);
                 entry["id"] = Value::String(r.rule.identifier());
@@ -250,6 +246,34 @@ impl Control {
             routes.push(entry);
         }
         data["routes"] = Value::Array(routes);
+        if !s.streams.rules.is_empty() {
+            data["streams"] = Value::Array(
+                s.streams
+                    .rules
+                    .iter()
+                    .map(|r| {
+                        let stats = &r.stats;
+                        let mut row = json!({
+                            "connections":stats.connections.load(Relaxed),
+                            "active":stats.active.load(Relaxed),
+                            "denied":stats.denied.load(Relaxed),
+                            "failovers":stats.failovers.load(Relaxed),
+                            "failures":stats.failures.load(Relaxed),
+                            "targets":r.targets.report(),
+                        });
+                        if !heartbeat {
+                            row["name"] = json!(r.rule.name);
+                            row["listen"] = json!(r.rule.listen);
+                            row["sni"] = json!(r.rule.sni);
+                        }
+                        if full {
+                            row["rule"] = json!(r.rule);
+                        }
+                        row
+                    })
+                    .collect(),
+            );
+        }
         if full {
             if matches!(report, Report::State | Report::Updated) {
                 data["pid"] = json!(std::process::id());
@@ -302,7 +326,9 @@ impl Control {
             Err(e) => return Answer::error(422, &e),
         };
         if op == "validate" {
-            return Answer::ok(json!({"count":next.routes.len(),"source":next.source.as_ref()}));
+            return Answer::ok(
+                json!({"count":next.routes.len(),"stream_count":next.streams.rules.len(),"source":next.source.as_ref()}),
+            );
         }
         next.gateway.access_log.prepare();
         if op != "reload"

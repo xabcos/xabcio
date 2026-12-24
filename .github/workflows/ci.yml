@@ -42,11 +42,13 @@ jobs:
           cargo test --locked
           target/release/xabcio check examples/quickstart.toml
           target/release/xabcio check xabcio.example.toml
+          target/release/xabcio check examples/streams.toml
       - name: Gateway, fleet and managed listener handoff
         run: |
           ulimit -n 4096
           python3 -B tests/rollout.py
           python3 -B tests/gateway.py target/release/xabcio
+          python3 -B tests/streams.py target/release/xabcio
           CHECK_DOCS=1 python3 -B tests/fleet.py target/release/xabcio
           python3 -B tests/upgrade.py target/release/xabcio --systemd
           XABCIO_TEST_SETCAP=1 python3 -B tests/rollout_systemd.py target/release/xabcio

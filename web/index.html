@@ -149,13 +149,19 @@
           <div id="rows"></div>
           <div id="empty" hidden></div>
         </section>
+        <section id="tcp" hidden>
+          <div class="toolbar">
+            <h2>TCP 转发 <span class="count" id="tcpCount"></span></h2>
+          </div>
+          <div id="tcpRows"></div>
+        </section>
       </section>
       <section id="config" hidden>
         <div class="heading">
           <div>
             <h1>配置文件</h1>
             <div class="meta">
-              <span id="draftState">已同步</span><span>路由和访问日志支持热更新</span>
+              <span id="draftState">已同步</span><span>规则可热更新，监听地址变更需重启</span>
             </div>
           </div>
           <div class="tools">
@@ -226,7 +232,7 @@
               required
               spellcheck="false"
             ></textarea>
-            <small>每行一个主机与端口，可加 https://。多地址轮询，自动跳过不可达节点。</small></label
+            <small>每行一个主机与端口，可加 https://。默认轮询，自动跳过不可达节点。</small></label
           >
           <div class="pair" id="limitField">
             <label

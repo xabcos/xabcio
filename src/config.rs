@@ -16,6 +16,8 @@ pub struct Config {
     pub gateway: Gateway,
     #[serde(default)]
     pub routes: Vec<Rule>,
+    #[serde(default)]
+    pub streams: Vec<crate::stream::Rule>,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -61,7 +63,7 @@ pub struct Rule {
     pub max_body_mib: u64,
 }
 
-fn hour() -> u64 {
+pub(crate) fn hour() -> u64 {
     3600
 }
 fn body_limit() -> u64 {
@@ -133,6 +135,7 @@ impl Config {
         {
             return Err("https 监听地址和 [[gateway.tls]] 需同时配置，并使用独立端口".into());
         }
+        crate::stream::validate(&conf.streams, g)?;
         let mut names = HashSet::new();
         let mut ids = HashSet::new();
         let mut matches = HashSet::new();

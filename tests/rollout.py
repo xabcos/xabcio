@@ -22,21 +22,25 @@ spec.loader.exec_module(remote)
 
 
 class NodeHealthTest(unittest.TestCase):
-    def state(self, *health, same_binary=True, **counts):
+    def state(self, *health, same_binary=True, tcp=None, wait_tcp=False, **counts):
         worker = remote.Worker.__new__(remote.Worker)
         worker.port, worker.token, worker.promoted = 9080, "test", True
         response = Mock(status=200)
         routes = [dict(targets=[dict(addr="shared", health=h)], diagnostics=dict(gateway_5xx=0))
                   for h in health]
         routes.append(dict(targets=[], diagnostics=counts or dict(gateway_5xx=0)))
-        response.read.return_value = json.dumps(dict(pid=42, build="test", revision="1",
-                                                     source="config", routes=routes))
+        state = dict(pid=42, build="test", revision="1", source="config", routes=routes)
+        def report(status):
+            if status:
+                state["streams"] = [dict(targets=[dict(addr="tcp", health=status)])]
+            return json.dumps(state)
+        response.read.side_effect = [report(t) for t in (tcp if isinstance(tcp, list) else [tcp])]
         with patch.object(remote.http.client, "HTTPConnection") as client, \
                 patch.object(remote, "pid", return_value=42), \
                 patch.object(remote.os.path, "samefile", return_value=same_binary), \
                 patch.object(Path, "read_bytes", return_value=b"config"):
             client.return_value.getresponse.return_value = response
-            return worker.state()
+            return worker.state(wait_tcp=wait_tcp)
 
     def test_shared_target_checked_before_counting(self):
         self.assertEqual(self.state("up", "up")["targets"], 1)
@@ -44,6 +48,21 @@ class NodeHealthTest(unittest.TestCase):
             for targets in (("up", bad), (bad, "up")):
                 with self.assertRaisesRegex(remote.Rejected, "unhealthy upstream"):
                     self.state(*targets)
+
+    def test_tcp_upstreams_count_and_gate_rollout(self):
+        self.assertEqual(self.state("up", tcp="up")["targets"], 2)
+        for bad in ("pending", "down"):
+            with self.assertRaisesRegex(remote.Rejected, "unhealthy upstream"):
+                self.state("up", tcp=bad)
+
+    def test_tcp_startup_wait_is_bounded_and_does_not_accept_failure(self):
+        with patch.object(remote.time, "sleep"):
+            self.assertEqual(self.state("up", tcp=["pending", "up"], wait_tcp=True)["targets"], 2)
+            with self.assertRaisesRegex(remote.Rejected, "unhealthy upstream"):
+                self.state("up", tcp=["pending", "down"], wait_tcp=True)
+            with patch.object(remote.time, "monotonic", side_effect=[10, 16]):
+                with self.assertRaisesRegex(remote.Rejected, "unhealthy upstream"):
+                    self.state("up", tcp="pending", wait_tcp=True)
 
     def test_only_configured_responses_are_expected(self):
         self.state(gateway_5xx=3, configured_5xx=3)

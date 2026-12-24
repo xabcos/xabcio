@@ -40,9 +40,9 @@ def setup():
     g.hits, g.proceed = [], threading.Event()
     g.certs()
     ports = set()
-    while len(ports) < 4:
+    while len(ports) < 5:
         ports.add(g.port())
-    g.admin, g.edge, g.https, control = ports
+    g.admin, g.edge, g.https, control, g.tcp = ports
     node = (root / "deploy/node.example.toml").read_text().split("console =")[0]
     Path("node.toml").write_text(node.replace("9447", str(control)))
     Path("xabcio.toml").write_text(f'''[gateway]
@@ -54,6 +54,10 @@ threads=1
 host="public.local"
 cert="public.crt"
 key="public.key"
+[[streams]]
+name="tcp"
+listen="127.0.0.1:{g.tcp}"
+targets=["127.0.0.1:{up.server_port}"]
 [[routes]]
 name="test"
 host="test.local"
@@ -116,6 +120,8 @@ def run():
         assert b" 101 " in fp.readline()
         while fp.readline() not in (b"", b"\r\n"):
             pass
+        tcp, tunnel = g.call(g.tcp, "/keep", raw=True)
+        assert tunnel.read(1) == b"A"
         conn, resp = g.call(g.edge, "/keep", raw=True)
         assert resp.read(1) == b"A"
         with subprocess.Popen([
@@ -136,6 +142,7 @@ def run():
                         time.sleep(0.004)
                     assert job.returncode == 0 and requests
                 assert state()["pid"] != old and Path("xabcio.previous").is_file()
+                assert g.call(g.tcp, "/tcp")[0] == 200
                 assert sum(p.startswith("/r") for _, p in g.hits) == requests
                 print(f"Node replaced, {requests} POST, no failure or duplicate", flush=True)
             else:
@@ -144,10 +151,12 @@ def run():
             ws.sendall(bytes([129, 130, 1, 2, 3, 4, ord("o") ^ 1, ord("k") ^ 2]))
             assert fp.read(8) == b"\x81\x02ok\x88\x02\x03\xf5"
             g.proceed.set()
+            assert tunnel.read() == b"B"
+            tcp.close()
             assert resp.read() == b"B"
             conn.close()
             assert curl.stdout.read() == b"B2" and curl.wait(3) == 0
-    print("existing HTTP/1 SSE, HTTP/2 TLS SSE and WebSocket frame complete", flush=True)
+    print("existing TCP, HTTP/1 SSE, HTTP/2 TLS SSE and WebSocket frame complete", flush=True)
     if supervised:
         pid = state()["pid"]
         shutil.copy2(binary, "xabcio.next")

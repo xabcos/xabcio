@@ -1,8 +1,8 @@
 # XABCIO
 
-[English](README.en.md) · [路由策略](docs/routing.md) · [多节点部署](docs/control.md) · [Agent 指南](web/llms.txt) · [OpenAPI](web/openapi.json)
+[English](README.en.md) · [路由策略](docs/routing.md) · [TCP 转发](docs/streams.md) · [多节点部署](docs/control.md) · [Agent 指南](web/llms.txt) · [OpenAPI](web/openapi.json)
 
-XABCIO 是基于 [Pingora](https://github.com/cloudflare/pingora) 的 HTTP 流量网关。一个 Rust 二进制内置管理台，可独立运行，也可用一个 Control 管理多个 Node。
+XABCIO 是基于 [Pingora](https://github.com/cloudflare/pingora) 的 HTTP 与 TCP 流量网关。一个 Rust 二进制内置管理台，可独立运行，也可用一个 Control 管理多个 Node。
 
 控制台默认中文。点击登录框或控制台右上角的 **EN** 切换至英文，点击 **中文** 切回。浏览器会记住选择。切换时保留当前节点、筛选条件和配置草稿。
 
@@ -73,10 +73,23 @@ cors = ["https://admin.example.com"]
 - 单机「回退上一版」保留本进程内上一份不同的 TOML。重启会清空历史。长期历史请单独备份。重载时重新读取证书内容和 DNS 记录。`[gateway]` 中仅 `access_log` 支持热更新。
 - 管理端口只允许回环地址。未设置 `XABCIO_ADMIN_TOKEN` 时，同机进程可以访问本地管理接口。共享机器上请始终设密钥。公网管理需显式启用独立 TLS 域名，见[部署说明](deploy/README.md)。
 
-## 请求如何转发
+## TCP 转发与 TLS 透传
+
+在已有配置中添加独立的 TCP 监听。以下规则只允许在本机访问。
+
+```toml
+[[streams]]
+name = "PostgreSQL"
+listen = "127.0.0.1:15432"
+targets = ["127.0.0.1:5432"]
+```
+
+指定 `sni` 后可在同一端口按 TLS 域名选择上游，由后端完成握手。没有配置 `[[streams]]` 时不启动额外的 TCP 转发服务。增删监听地址需要重启，已绑定端口的规则可以热更新。参见[配置示例](examples/streams.toml)和[转发规则、并发限制与权限](docs/streams.md)。
+
+## HTTP 请求如何转发
 
 1. Host 使用散列表，优先匹配具体域名，再尝试 `*`。同域优先精确路径，再按路径前缀从长到短，等长时正则优先，同优先级按配置顺序。`/v1` 匹配 `/v1/models`，不会误匹配 `/v10`。路径和查询串原样发给上游。
-2. 校验时解析 DNS、编译正则、构建连接参数。发布用 ArcSwap 原子切换。未变更的路由复用统计、缓存和探测状态。每轮按地址探测 TCP 连接，超时 2 秒。常规探测间隔 10 秒，失败地址在本轮结束 1 秒后复测，仍失败时每隔 2 秒再试。请求在可用地址间轮询。TCP 可达仅说明端口接受连接。
+2. 校验时解析 DNS、编译正则、构建连接参数。发布用 ArcSwap 原子切换。未变更的路由复用统计、缓存和探测状态。每轮按地址探测 TCP 连接，超时 2 秒。常规探测间隔 10 秒，失败地址在本轮结束 1 秒后复测，仍失败时每隔 2 秒再试。默认在可用地址间轮询。长连接业务可选 `least_active`，HTTP 按在途请求数、TCP 按活动连接数选择上游。见[上游选择与恢复](docs/routing.md#上游选择与恢复)。TCP 可达仅说明端口接受连接。
 3. Pingora 处理连接池、HTTP/1.1、下游 HTTP/2、TLS 和流式转发。每次请求最多一次上游尝试，避免重复提交计费请求。保留业务认证头与下划线会话头。客户端地址按对端重建，只有可信代理网段可以提交 `CF-Connecting-IP`。
 4. 读写超时按流量间隔计算。带长度的超限请求可在转发前拒绝。流式上传按已读字节限制，返回 413 前可能有部分数据已流向上游。响应侧不做全量缓冲，按需启用的公开缓存除外。
 
@@ -88,6 +101,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python3 tests/gateway.py target/release/xabcio
+python3 tests/streams.py target/release/xabcio
 CHECK_DOCS=1 python3 tests/fleet.py target/release/xabcio
 python3 tests/upgrade.py target/release/xabcio
 ```

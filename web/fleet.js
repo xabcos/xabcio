@@ -88,6 +88,47 @@ const fleet = (() => {
     box.append(t);
     return box;
   }
+  // Build the table once per revision. Polling must preserve focus and open drafts.
+  function streams(rules) {
+    $('tcp').hidden = !rules?.length;
+    if (!rules?.length) {
+      $('tcpRows').replaceChildren();
+      return;
+    }
+    $('tcpCount').textContent = tr('{0} 条规则', rules.length);
+    const updates = [];
+    const rows = rules.map((r, i) => {
+      const counts = ['active', 'connections', 'denied', 'failures'].map((key) => {
+        const value = node('span');
+        let last;
+        updates.push(() => {
+          if (last === r[key]) return;
+          last = r[key];
+          value.textContent = fmt(last);
+        });
+        return value;
+      });
+      const target = node('div');
+      let health, failovers;
+      updates.push(() => {
+        const next = targetStatus(r);
+        if (next === health && failovers === r.failovers) return;
+        health = next;
+        failovers = r.failovers;
+        target.replaceChildren(badge(tr(statusNames[next]), next), node('small', '', r.rule.targets.join(', ')));
+        const details = [];
+        if (r.rule.balance === 'least_active') details.push(tr('最少连接'));
+        if (failovers) details.push(tr('已切换上游 {0} 次', fmt(failovers)));
+        if (details.length) target.append(node('small', '', details.join(' · ')));
+      });
+      target.className = 'pairCell';
+      return [cell(r.name, r.sni), r.listen, target, ...counts, btn('编辑配置', () => jumpTo('streams', i))];
+    });
+    $('tcpRows').replaceChildren(table(
+      ['规则 / SNI', '监听地址', '上游地址', '当前连接', '累计连接', '已拒绝', '转发失败', ''], rows,
+    ));
+    return () => updates.forEach((update) => update());
+  }
   function diagnostics(routes) {
     const box = $('diagnostics');
     box.hidden = !routes.length || routes.some((r) => !r.diagnostics);
@@ -152,6 +193,7 @@ const fleet = (() => {
       samples = [];
       $('raw').value = '';
       $('rows').replaceChildren();
+      streams();
       $('peer').value = id;
     }
     last = 0;
@@ -289,7 +331,7 @@ const fleet = (() => {
         diff.append(block);
         continue;
       }
-      block.append(node('h3', '', b.name || a.name || tr('网关')));
+      block.append(node('h3', '', r.stream ? 'TCP · ' + r.stream : b.name || a.name || tr('网关')));
       if (review && b.host) {
         const hosts = [b.host, ...(b.aliases || [])].join(', ');
         block.append(node('pre', '', [hosts + ' ' + b.path, ...b.targets].join('\n')));
@@ -604,7 +646,7 @@ const fleet = (() => {
       } else p.source = args.source;
       if (path === 'validate') {
         const preview = await request('changes', { ...p, dry_run: true });
-        if (preview.diff.some((r) => r.before?.route_order)) details(preview);
+        if (preview.diff.some((r) => r.stream || r.before?.route_order)) details(preview);
         return preview;
       }
       const d = await request('changes', p);
@@ -675,6 +717,7 @@ const fleet = (() => {
     dirty = false;
     $('raw').value = '';
     clearKey();
+    streams();
     for (const id of ['panel', 'diff', 'rows', 'peer', 'grants', 'serviceSelect']) $(id).replaceChildren();
     document.querySelectorAll('[data-fleet]').forEach((a) => (a.hidden = true));
     $('peer').hidden = true;
@@ -683,6 +726,7 @@ const fleet = (() => {
     init,
     localize,
     diagnostics,
+    streams,
     reset,
     navigate,
     ready,

@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [Agent guide](web/llms.txt) · [OpenAPI](web/openapi.json)
 
-XABCIO is an HTTP gateway built on [Pingora](https://github.com/cloudflare/pingora). One Rust binary includes the proxy, the web console and an optional control plane. Run it on a single machine or manage several nodes from one console.
+XABCIO is an HTTP and TCP gateway built on [Pingora](https://github.com/cloudflare/pingora). One Rust binary includes the proxy, the web console and an optional control plane. Run it on a single machine or manage several nodes from one console.
 
 The console opens in Chinese by default. Select **EN** in the upper-right corner of the sign-in dialog or console to switch to English. Select **中文** to switch back. Your browser remembers the language, and switching preserves the selected node, filters and unsaved configuration.
 
@@ -10,6 +10,14 @@ The console opens in Chinese by default. Select **EN** in the upper-right corner
   <source media="(prefers-color-scheme: dark)" srcset="docs/console-dark.png">
   <img alt="XABCIO console showing three local test nodes, their routes and request counts" src="docs/console.png">
 </picture>
+
+## TCP forwarding
+
+Use `[[streams]]` for raw TCP and TLS passthrough on dedicated listeners. An optional exact SNI name selects the backend from the initial TLS ClientHello. The backend handles TLS. Rules on existing listeners can be updated live through an owner TOML change. Adding or removing a listener requires a restart. Domain-scoped keys cannot read or change TCP rules. See the [loopback example](examples/streams.toml) and [TCP reference in Chinese](docs/streams.md).
+
+## Load balancing
+
+Round robin is the default. For long-lived traffic, set `policy.balance = "least_active"` on an HTTP route or `balance = "least_active"` on a TCP rule. Each rule counts in-flight requests or open connections per upstream address. Ties rotate. HTTP requests are never replayed. If a TCP connection fails to open, the gateway can try one other address within the original connect timeout. An established tunnel stays on its original upstream.
 
 ## Try it locally
 

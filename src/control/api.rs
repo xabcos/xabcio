@@ -18,6 +18,15 @@ fn in_scope(k: &Key, r: &Value) -> bool {
                 .as_array()
                 .is_some_and(|a| a.iter().all(|h| h.as_str().is_some_and(|h| k.domain(h))))
 }
+fn counters(row: &Value) -> Value {
+    let fields = row
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name.as_str() != "rule")
+        .map(|(name, value)| (name.clone(), value.clone()));
+    Value::Object(fields.collect())
+}
 fn filter(k: &Key, s: &Value, stats: bool) -> Value {
     let mut v = json!({"revision":s["revision"],"version":s["version"],"workers":s["workers"],"uptime":s["uptime"],"build":s["build"]});
     let mut routes = Vec::new();
@@ -29,13 +38,7 @@ fn filter(k: &Key, s: &Value, stats: bool) -> Value {
     {
         if stats {
             // Do not copy route policies into the counters response.
-            let fields = row
-                .as_object()
-                .unwrap()
-                .iter()
-                .filter(|(name, _)| name.as_str() != "rule")
-                .map(|(name, value)| (name.clone(), value.clone()));
-            routes.push(Value::Object(fields.collect()));
+            routes.push(counters(row));
             continue;
         }
         let mut r = row.clone();
@@ -52,6 +55,15 @@ fn filter(k: &Key, s: &Value, stats: bool) -> Value {
         routes.push(r);
     }
     v["routes"] = Value::Array(routes);
+    if k.owner()
+        && let Some(streams) = s["streams"].as_array()
+    {
+        v["streams"] = if stats {
+            Value::Array(streams.iter().map(counters).collect())
+        } else {
+            s["streams"].clone()
+        };
+    }
     if !stats && k.owner() {
         for key in ["source", "gateway", "rollback"] {
             v[key] = s[key].clone()

@@ -8,7 +8,9 @@ mod node;
 mod policy;
 mod proxy;
 mod router;
+mod stream;
 mod tls;
+mod upstream;
 mod wire;
 
 use admin::{Admin, Control};
@@ -124,6 +126,9 @@ fn run() -> Result<(), String> {
             "loopback"
         }
     );
+    if !snap.streams.rules.is_empty() {
+        eprintln!("TCP · {} rules", snap.streams.rules.len());
+    }
     if cmd == "check" {
         return Ok(());
     }
@@ -140,6 +145,8 @@ fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if upgrade {
         node::check_upgrade_dir()?;
+    } else {
+        snap.streams.check_bindings()?;
     }
     let conf = ServerConf {
         upgrade_sock: node::SOCKET.into(),
@@ -176,7 +183,10 @@ fn run() -> Result<(), String> {
         eprintln!("https://{addr} · {} certificates", g.tls.len());
         edge.add_tls_with_settings(&addr.to_string(), None, settings);
     }
-    let probes = router::Probes(control.live.clone(), control.refresh.clone());
+    if let Some(streams) = snap.streams.service(control.live.clone()) {
+        server.add_service(streams);
+    }
+    let probes = upstream::Probes(control.live.clone(), control.refresh.clone());
     let mut admin = Service::new("Control".into(), console);
     admin.add_tcp(&g.admin.to_string());
     admin.threads = Some(1);

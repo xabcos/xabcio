@@ -128,6 +128,9 @@ pub async fn needs_review(
     if key.owner() {
         return Ok(false);
     }
+    if before.streams != after.streams {
+        return Err(super::denied());
+    }
     let previous: HashMap<_, _> = before.routes.iter().map(|r| (r.identifier(), r)).collect();
     let bindings: Vec<_> = after
         .routes
